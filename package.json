@@ -28,9 +28,10 @@
     "node": ">=26"
   },
   "bin": {
-    "omo": "dist/main.js"
+    "omo": "bin/omo.js"
   },
   "files": [
+    "bin",
     "dist"
   ],
   "scripts": {
