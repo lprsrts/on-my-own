@@ -8,7 +8,8 @@ import { RecordError } from "./ledger.ts";
 import { createRuntime } from "./models.ts";
 import { createSession, openWorkspace, type Workspace } from "./session.ts";
 import { setAside } from "./store.ts";
-import { askToSetAside, startTui } from "./tui.ts";
+import { surveyFolder, tooMuch } from "./room.ts";
+import { askToSetAside, askWhichFolder, startTui } from "./tui.ts";
 
 const dim = (s: string) => styleText("dim", s, { stream: process.stderr });
 const fail = (error: unknown): never => {
@@ -18,7 +19,18 @@ const fail = (error: unknown): never => {
 
 process.title = "omo";
 
-const root = resolve(process.argv[2] ?? ".");
+/** The folder named, or the one omo is started in; one with a lot in it is surveyed first, to ask before reading it. */
+const root = await (async () => {
+	let folder = resolve(process.argv[2] ?? ".");
+	for (;;) {
+		const survey = surveyFolder(folder, dataDir());
+		if (!tooMuch(survey)) return folder;
+		const chosen = await askWhichFolder(survey);
+		if (chosen === undefined) process.exit(0);
+		if (chosen === folder) return folder;
+		folder = chosen;
+	}
+})().catch(fail);
 
 /** The folder opened; a record omo cannot read is set aside first if the person says so. */
 async function open(): Promise<Workspace> {

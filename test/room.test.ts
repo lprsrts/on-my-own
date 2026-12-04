@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cpSync, globSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, globSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -9,7 +9,7 @@ import * as mupdf from "mupdf";
 import { Understanding } from "../src/graph.ts";
 import { Ledger } from "../src/ledger.ts";
 import { renderLines } from "../src/pdf.ts";
-import { Room } from "../src/room.ts";
+import { Room, surveyFolder, tooMuch } from "../src/room.ts";
 import { resolvePassage } from "../src/sources.ts";
 import { Catalog, type Ref } from "../src/units.ts";
 import { textFragmentLink } from "../src/web.ts";
@@ -186,4 +186,57 @@ test("a manifest cut off by a crash is rebuilt", () => {
 	writeFileSync(join(broken.stateDir, "room.json"), '{"local":{"oth');
 	const reopened = new Room(other, data);
 	assert.equal(reopened.sync().sources, 1);
+});
+
+test("a folder is surveyed before it is read: what is new or changed, by subfolder, without reading a file", () => {
+	const root = tempDir();
+	const data = tempDir();
+	writeFileSync(join(root, "a.pdf"), makePdf());
+	writeFileSync(join(root, "notes.txt"), "Charge is conserved.");
+	// Not a PDF or an image and too big to be text, so not a source; left-out folders are not counted.
+	writeFileSync(join(root, "disk.img"), Buffer.alloc(2_000_000, 1));
+	for (const dir of [".git", "node_modules", "lectures", "photos"]) mkdirSync(join(root, dir));
+	writeFileSync(join(root, ".git", "x.txt"), "x");
+	writeFileSync(join(root, "node_modules", "y.txt"), "y");
+	writeFileSync(join(root, "lectures", "one.pdf"), makePdf());
+	writeFileSync(join(root, "lectures", "two.pdf"), makePdf());
+	writeFileSync(join(root, "photos", "board.jpg"), "not really a photo");
+
+	const first = surveyFolder(root, data);
+	assert.deepEqual([first.files, first.pdfs, first.images, first.unchanged, first.more], [5, 3, 1, 0, false]);
+	assert.deepEqual(first.parts.map((p) => [p.name, p.files, p.pdfs]), [["", 2, 1], ["lectures", 2, 2], ["photos", 1, 0]]);
+	assert.equal(tooMuch(first), false);
+
+	// Once read, only what changed is left; an image no model has read is still to read.
+	new Room(root, data).sync();
+	const again = surveyFolder(root, data);
+	assert.deepEqual([again.files, again.unchanged], [1, 4]);
+
+	// The limit is shared: the subfolders get what the folder's own three files leave, and one with no share has more.
+	const cut = surveyFolder(root, tempDir(), 4);
+	assert.deepEqual(cut.parts.map((p) => [p.name, p.files, p.more]), [["", 2, false], ["photos", 1, false], ["lectures", 0, true]]);
+	assert.equal(cut.more, true);
+	assert.equal(tooMuch({ ...cut, files: 1001 }), true);
+	assert.equal(tooMuch({ ...cut, bytes: 600 * 1024 ** 2 }), true);
+});
+
+test("the survey offers the folders that hold the most PDFs, at any depth, none inside another", () => {
+	const root = tempDir();
+	const put = (dir: string, n: number) => {
+		mkdirSync(join(root, dir), { recursive: true });
+		for (let i = 0; i < n; i++) writeFileSync(join(root, dir, `${i}.pdf`), "%PDF");
+	};
+	put("dev/academic/lectures/fub", 5);
+	put("dev/academic/lectures/fub/later", 3);
+	put("dev/academic/literature", 4);
+	put("Downloads", 6);
+	put("dev/code/repo", 1);
+	put("a/b/c/d/e", 2);
+	const survey = surveyFolder(root, tempDir());
+	assert.deepEqual(survey.sources, [
+		{ path: "Downloads", pdfs: 6 },
+		{ path: join("dev", "academic", "lectures", "fub"), pdfs: 8 },
+		{ path: join("dev", "academic", "literature"), pdfs: 4 },
+		{ path: join("a", "b", "c", "d", "e"), pdfs: 2 },
+	]);
 });

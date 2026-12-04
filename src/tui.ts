@@ -55,7 +55,8 @@ import { formulaImage, inlineFormulas, type Piece, splitFormulas, subSup } from 
 import type { ChatModel, ThinkingLevel } from "./models.ts";
 import type { Visit } from "./ledger.ts";
 import type { JudgementItem, PathItem, Session } from "./session.ts";
-import { deleteAside, deleteStore, formatBytes, setAside, viewStore } from "./store.ts";
+import type { Survey } from "./room.ts";
+import { deleteAside, deleteStore, formatBytes, setAside, storeBytes, viewStore } from "./store.ts";
 import { createTheme, keyHint, type Paint, themeMode } from "./theme.ts";
 import { firstLine, groupPlaces, inlineMarkdown, isMarkdown, label, mark, origin, type Place, placeOf, placeOfRead, PLAIN, pageImage, recordLine, textFragmentLink, viewableImage } from "./view.ts";
 
@@ -208,6 +209,56 @@ export function askToSetAside(problem: string, terminal: Terminal = new ProcessT
 			cancel: "quit",
 			onSelect: (_, index) => answer(index === 0),
 			onCancel: () => answer(false),
+		});
+		tui.addChild(choose);
+		tui.setFocus(choose);
+		tui.start();
+	});
+}
+
+const count = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;
+
+/** A survey's numbers on one line: how much there is to read, and how many of the files are PDFs and images. */
+function surveyLine(p: { files: number; bytes: number; pdfs: number; images: number; more: boolean }): string {
+	const plus = p.more ? "+" : "";
+	const kinds = [...(p.pdfs ? [count(p.pdfs, "PDF")] : []), ...(p.images ? [count(p.images, "image")] : [])];
+	return `${p.files.toLocaleString("en-US")}${plus} ${p.files === 1 && !plus ? "file" : "files"}${kinds.length ? ` (${kinds.join(", ")})` : ""} · ${formatBytes(p.bytes)}${plus}`;
+}
+
+/**
+ * Before reading a folder with more in it than sources usually are: what there is to read and where, and the folders
+ * inside it that hold the most PDFs, to open instead. Gives the folder to open, or nothing to quit.
+ */
+export function askWhichFolder(survey: Survey, terminal: Terminal = new ProcessTerminal()): Promise<string | undefined> {
+	const theme = createTheme(themeMode(readConfig().theme));
+	const tui = new TuiMainScreen(terminal);
+	const where = tilde(survey.root);
+	const shown = survey.parts.slice(0, 6);
+	const instead = survey.sources;
+	const width = Math.min(28, Math.max(...shown.map((p) => (p.name || "(its own files)").length)));
+	const lines = [
+		`${where} has more to read than a folder of sources usually does:`,
+		`  ${surveyLine(survey)}`,
+		...shown.map((p) => `  ${(p.name || "(its own files)").slice(0, width).padEnd(width)}  ${surveyLine(p)}`),
+		...(survey.parts.length > shown.length ? [`  and ${count(survey.parts.length - shown.length, "more folder")}`] : []),
+		"omo keeps a text copy of every file it reads.",
+		...(instead.length ? ["", "The folders holding the most PDFs are offered first."] : []),
+	];
+	const choices = [...instead.map((f) => `Open ${f.path} instead (${count(f.pdfs, "PDF")})`), `Read all of ${where}`, "Quit"];
+	return new Promise((resolve) => {
+		const answer = (folder: string | undefined) => {
+			tui.stop();
+			resolve(folder);
+		};
+		for (const line of lines) tui.addChild(new Text(theme.dim(line), 1, 0));
+		const choose = new ChoiceSelector({
+			title: "Which folder should omo read?",
+			choices,
+			theme,
+			cancel: "quit",
+			onSelect: (_, index) =>
+				answer(index < instead.length ? join(survey.root, instead[index].path) : index === instead.length ? survey.root : undefined),
+			onCancel: () => answer(undefined),
 		});
 		tui.addChild(choose);
 		tui.setFocus(choose);
@@ -807,13 +858,18 @@ export function startTui(options: TuiOptions): Tui {
 		const store = viewStore(dir);
 		const asideBytes = store.aside.reduce((sum, a) => sum + a.bytes, 0);
 		const lines = [
-			`data: ${tilde(dir)} · ${formatBytes(store.bytes)}`,
+			`data: ${tilde(dir)} · counting…`,
 			`record: ${ledger.events.length - 1} entries since ${store.record?.started ? day(store.record.started) : ""} · ${formatBytes(store.record?.bytes ?? 0)}`,
 			...(store.aside.length ? [`set aside: ${store.aside.length} ${store.aside.length === 1 ? "record" : "records"} · ${formatBytes(asideBytes)}`] : []),
 			"sign-ins and settings live elsewhere",
 		];
 		log.addChild(new Spacer(1));
-		for (const line of lines) log.addChild(new Text(dim(line), 1, 0));
+		const texts = lines.map((line) => new Text(dim(line), 1, 0));
+		for (const text of texts) log.addChild(text);
+		void storeBytes(dir).then((bytes) => {
+			texts[0].setText(dim(`data: ${tilde(dir)} · ${formatBytes(bytes)}`));
+			tui.requestRender();
+		});
 		const reopen = () => quit(options.onReopen ?? options.onQuit);
 		const confirm = (what: string, then: () => void) =>
 			show(

@@ -11,7 +11,11 @@ export class FakeTerminal implements Terminal {
 	}
 	stop(): void {}
 	async drainInput(): Promise<void> {}
-	write(): void {}
+	/** Everything drawn, as written. */
+	output = "";
+	write(data: string): void {
+		this.output += data;
+	}
 	moveBy(): void {}
 	hideCursor(): void {}
 	showCursor(): void {}

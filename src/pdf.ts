@@ -1,6 +1,10 @@
 // PDF sources. Extracted text is what the hidden guide searches; the person is shown the real page region.
 import * as mupdf from "mupdf";
 
+// mupdf writes what it finds wrong in a damaged PDF straight to the terminal, through omo's screen. omo reads such a
+// PDF as far as it can, and a PDF it cannot read at all is reported as skipped, so the messages are dropped.
+mupdf.setLog(() => {});
+
 interface PageLine {
 	text: string;
 	/** Left, top, right and bottom of the line on the page, in PDF points. Blank separator lines have none. */

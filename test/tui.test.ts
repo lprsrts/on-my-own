@@ -10,7 +10,7 @@ import { stripTerminalSequences } from "@earendil-works/pi-tui";
 process.env.OMO_DIR = mkdtempSync(join(tmpdir(), "omo-tui-settings-"));
 import { createRuntime } from "../src/models.ts";
 import { createSession, openWorkspace } from "../src/session.ts";
-import { askToSetAside, startTui } from "../src/tui.ts";
+import { askToSetAside, askWhichFolder, startTui } from "../src/tui.ts";
 import { viewStore } from "../src/store.ts";
 import type { Ref } from "../src/units.ts";
 import { FakeTerminal } from "./fake-terminal.ts";
@@ -428,6 +428,37 @@ test("a record omo cannot read is put to the person before anything opens: set i
 			await new Promise((r) => setTimeout(r, 20));
 		}
 		assert.equal(await answer, go);
+	}
+});
+
+test("a folder with a lot in it asks first: what there is and where, and offers the folders inside it with the most PDFs", async () => {
+	const part = (name: string, files: number, pdfs: number, more = false) => ({ name, files, bytes: files * 300_000, pdfs, images: 0, more });
+	const survey = {
+		root: "/x/home",
+		files: 6830,
+		bytes: 6830 * 300_000,
+		pdfs: 912,
+		images: 0,
+		more: true,
+		unchanged: 0,
+		parts: [part("Library", 5000, 12, true), part("Downloads", 1830, 900)],
+		sources: [{ path: "Downloads", pdfs: 900 }, { path: "dev/academic/kit/lectures/fub", pdfs: 19 }],
+	};
+	for (const [keys, folder] of [[["\r"], "/x/home/Downloads"], [["\x1b[B", "\r"], "/x/home/dev/academic/kit/lectures/fub"], [["\x1b[B", "\x1b[B", "\r"], "/x/home"], [["\x1b"], undefined]] as const) {
+		const terminal = new FakeTerminal();
+		const answer = askWhichFolder(survey, terminal);
+		await new Promise((r) => setTimeout(r, 20));
+		const screen = stripTerminalSequences(terminal.output);
+		assert.match(screen, /\/x\/home has more to read/);
+		assert.match(screen, /6,830\+ files \(912 PDFs\) · 1\.9 GB\+/);
+		assert.match(screen, /Downloads\s+1,830 files \(900 PDFs\) · 523\.6 MB +\r\n/);
+		assert.match(screen, /Library\s+5,000\+ files \(12 PDFs\) · /);
+		assert.match(screen, /→ Open Downloads instead \(900 PDFs\)[\s\S]*Open dev\/academic\/kit\/lectures\/fub instead \(19 PDFs\)[\s\S]*Read all of \/x\/home[\s\S]*Quit/);
+		for (const key of keys) {
+			terminal.type(key);
+			await new Promise((r) => setTimeout(r, 20));
+		}
+		assert.equal(await answer, folder);
 	}
 });
 

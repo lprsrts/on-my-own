@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Ledger, RecordError } from "../src/ledger.ts";
-import { deleteAside, deleteStore, formatBytes, setAside, viewStore } from "../src/store.ts";
+import { deleteAside, deleteStore, formatBytes, setAside, storeBytes, viewStore } from "../src/store.ts";
 
-test("the store shows its record and what is set aside; a record set aside makes room for a new one, and deleting asks for nothing more", () => {
+test("the store shows its record and what is set aside; a record set aside makes room for a new one, and deleting asks for nothing more", async () => {
 	const dir = join(mkdtempSync(join(tmpdir(), "omo-store-")), "omo");
 	new Ledger(dir).recordQuery("what is a volt?");
 	mkdirSync(join(dir, "renders"));
@@ -14,7 +14,7 @@ test("the store shows its record and what is set aside; a record set aside makes
 	const view = viewStore(dir);
 	assert.equal(view.record?.entries, 1);
 	assert.match(view.record?.started ?? "", /^\d{4}-\d\d-\d\d/);
-	assert.ok(view.bytes > 2000);
+	assert.ok((await storeBytes(dir)) > 2000);
 	assert.deepEqual(view.aside, []);
 
 	const name = setAside(dir);
@@ -29,8 +29,8 @@ test("the store shows its record and what is set aside; a record set aside makes
 	assert.ok(existsSync(join(dir, "ledger.jsonl")));
 	deleteStore(dir);
 	assert.equal(existsSync(dir), false);
-	assert.equal(viewStore(dir).bytes, 0);
-	assert.deepEqual([formatBytes(500), formatBytes(20_000), formatBytes(3_300_000)], ["500 B", "20 KB", "3.1 MB"]);
+	assert.equal(await storeBytes(dir), 0);
+	assert.deepEqual([formatBytes(500), formatBytes(20_000), formatBytes(3_300_000), formatBytes(2_282_000_000)], ["500 B", "20 KB", "3.1 MB", "2.1 GB"]);
 });
 
 test("a record omo cannot read is a RecordError, which the app offers to set aside", () => {

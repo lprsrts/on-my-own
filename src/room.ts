@@ -89,6 +89,143 @@ function readManifest(file: string): Manifest | undefined {
 	}
 }
 
+/** A folder's part of the store, keyed by the folder's real path. */
+const stateDirOf = (data: string, realRoot: string) => join(data, "folders", createHash("sha256").update(realRoot).digest("hex").slice(0, 16));
+
+/** Files and folders a sources folder's reading copies leave out. */
+const leftOut = (name: string, directory: boolean) => name.startsWith(".") || (directory && SKIP_DIRS.has(name));
+
+/** Files to read in one part of a folder: the folder's own files, or one subfolder and everything under it. */
+export interface Part {
+	/** The subfolder's name; empty for the folder's own files. */
+	name: string;
+	files: number;
+	bytes: number;
+	pdfs: number;
+	images: number;
+	/** It has more files than were counted. */
+	more: boolean;
+}
+
+/** What opening a folder would read: the files new or changed since omo last read it, counted without reading any. */
+export interface Survey {
+	root: string;
+	files: number;
+	bytes: number;
+	pdfs: number;
+	images: number;
+	/** Some part has more files than were counted. */
+	more: boolean;
+	/** Files read before and unchanged since. */
+	unchanged: number;
+	/** Parts with files to read, the most files first. */
+	parts: Part[];
+	/**
+	 * The folders, at any depth, that hold the most PDFs to read directly, relative to the folder: where its sources
+	 * likely are. None is inside another; each counts every PDF inside it.
+	 */
+	sources: { path: string; pdfs: number }[];
+}
+
+/**
+ * At most `limit` files are counted, so a huge folder is surveyed in about the same time as a small one. Each folder
+ * counts its own files first and shares what is left of its limit evenly among its subfolders, so the count reaches
+ * every corner of the folder instead of spending it all in the first deep one.
+ */
+export function surveyFolder(root: string, data: string, limit = 20_000): Survey {
+	const realRoot = realpathSync.native(root);
+	const known = readManifest(join(stateDirOf(data, realRoot), "room.json"))?.local ?? {};
+	const survey: Survey = { root, files: 0, bytes: 0, pdfs: 0, images: 0, more: false, unchanged: 0, parts: [], sources: [] };
+	const pdfsIn = new Map<string, number>();
+	const read = (dir: string) => {
+		try {
+			return readdirSync(dir, { withFileTypes: true }).filter((e) => !leftOut(e.name, e.isDirectory()));
+		} catch {
+			return [];
+		}
+	};
+	/** Counts what is in `dir` into `part`, up to `budget` files; gives back how many it counted. */
+	const count = (part: Part, dir: string, budget: number, deep: boolean): number => {
+		const entries = read(dir);
+		let used = 0;
+		for (const entry of entries) {
+			if (!entry.isFile()) continue;
+			if (used >= budget) {
+				part.more = true;
+				return used;
+			}
+			used++;
+			const abs = join(dir, entry.name);
+			const stat = statSync(abs, { throwIfNoEntry: false });
+			if (!stat) continue;
+			const was = known[relative(root, abs).split(sep).join("/")];
+			if (was && was.mtimeMs === stat.mtimeMs && was.size === stat.size) {
+				survey.unchanged++;
+				continue;
+			}
+			const pdf = entry.name.toLowerCase().endsWith(".pdf"), image = isImage(entry.name);
+			if (!pdf && !image && stat.size > MAX_TEXT_BYTES) continue;
+			part.files++;
+			part.bytes += stat.size;
+			if (pdf) {
+				part.pdfs++;
+				pdfsIn.set(dir, (pdfsIn.get(dir) ?? 0) + 1);
+			}
+			if (image) part.images++;
+		}
+		if (!deep) return used;
+		const dirs = entries.filter((e) => e.isDirectory());
+		for (const [i, entry] of dirs.entries()) {
+			const share = Math.floor((budget - used) / (dirs.length - i));
+			if (share < 1) {
+				part.more = true;
+				break;
+			}
+			used += count(part, join(dir, entry.name), share, true);
+		}
+		return used;
+	};
+	const part = (name: string): Part => ({ name, files: 0, bytes: 0, pdfs: 0, images: 0, more: false });
+	const own = part("");
+	let left = limit - count(own, root, limit, false);
+	const parts = [own];
+	const dirs = read(root).filter((e) => e.isDirectory());
+	for (const [i, entry] of dirs.entries()) {
+		const p = part(entry.name);
+		parts.push(p);
+		const share = Math.floor(left / (dirs.length - i));
+		if (share < 1) p.more = true;
+		else left -= count(p, join(root, entry.name), share, true);
+	}
+	for (const p of parts) {
+		survey.files += p.files;
+		survey.bytes += p.bytes;
+		survey.pdfs += p.pdfs;
+		survey.images += p.images;
+		survey.more ||= p.more;
+	}
+	survey.parts = parts.filter((p) => p.files || p.more).sort((a, b) => b.files - a.files);
+	const inside = (a: string, b: string) => a === b || a.startsWith(b + sep);
+	for (const [dir, pdfs] of [...pdfsIn].sort((a, b) => b[1] - a[1])) {
+		if (dir === root || survey.sources.length === 4) continue;
+		const path = relative(root, dir);
+		if (survey.sources.some((s) => inside(path, s.path) || inside(s.path, path))) continue;
+		survey.sources.push({ path, pdfs });
+	}
+	// Each offered folder with every PDF inside it, as the person would get by opening it.
+	for (const source of survey.sources) {
+		const dir = join(root, source.path);
+		source.pdfs = [...pdfsIn].reduce((sum, [d, n]) => sum + (inside(d, dir) ? n : 0), 0);
+	}
+	return survey;
+}
+
+/**
+ * More to read than a sources folder usually holds: worth asking first. Once a big folder is read, what is left to
+ * read is what changed, so it is not asked about again.
+ */
+export const tooMuch = (s: Survey) => s.files > 1000 || s.bytes > 500 * 1024 ** 2;
+
 export class Room {
 	readonly root: string;
 	/** The person's store. */
@@ -108,7 +245,7 @@ export class Room {
 		this.data = data;
 		// native: on a case-insensitive disk it gives the path's real case, so one folder has one key however it is typed.
 		this.realRoot = realpathSync.native(root);
-		this.stateDir = join(data, "folders", createHash("sha256").update(this.realRoot).digest("hex").slice(0, 16));
+		this.stateDir = stateDirOf(data, this.realRoot);
 		this.dir = join(this.stateDir, "room");
 		this.manifestFile = join(this.stateDir, "room.json");
 		mkdirSync(this.dir, PRIVATE_DIR);
@@ -128,7 +265,7 @@ export class Room {
 		const entries = globSync("**", {
 			cwd: this.root,
 			withFileTypes: true,
-			exclude: (entry) => entry.name.startsWith(".") || (entry.isDirectory() && SKIP_DIRS.has(entry.name)),
+			exclude: (entry) => leftOut(entry.name, entry.isDirectory()),
 		});
 		for (const entry of entries) {
 			if (!entry.isFile()) continue;
@@ -140,6 +277,8 @@ export class Room {
 				seen.add(rel);
 				continue;
 			}
+			// Too big to be text, and not a PDF or an image: not a source, so not read at all.
+			if (stat.size > MAX_TEXT_BYTES && !isImage(rel) && !rel.toLowerCase().endsWith(".pdf")) continue;
 			try {
 				const bytes = readFileSync(abs);
 				const image = isImage(rel);
