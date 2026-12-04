@@ -24,6 +24,8 @@ test("a label is one short line, without the quotes a model may put round it, or
 	const content = labelContext(request).messages[0].content as string;
 	assert.match(content, /Their note:\npoint-wise particles/);
 	assert.match(content, /says the same as your note:\n1\. - idealerweise[^\n]*\n2\. Sein Impuls/);
+	// Told how many rows: a model left to count writes one per idea, runs out of room and gives none.
+	assert.match(content, /with exactly 2 rows, one for each numbered passage:$/);
 });
 
 test("the model's answer gives a title and every row's words, or only what fits", () => {

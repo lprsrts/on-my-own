@@ -9,9 +9,9 @@ import type { ChatModel } from "./models.ts";
 /** Most characters of a title shown; the model is asked for fewer, so one a little over is still shown. */
 export const TITLE_MAX = 80;
 const TITLE_ASKED = 56;
-/** Most characters of a row's words shown, and asked for. */
-export const ROW_MAX = 48;
-const ROW_ASKED = 36;
+/** Most characters of a row's words shown; the model is asked for fewer, so one a little over is still shown. */
+export const ROW_MAX = 60;
+const ROW_ASKED = 40;
 
 /** What labels are written for: a note's judgement, with the passages under each of its fixed headings. */
 export interface LabelRequest {
@@ -44,9 +44,11 @@ Answer with the JSON object only: {"language": "...", "title": "...", "rows": [{
 export function labelContext(request: LabelRequest): Context {
 	let n = 0;
 	const groups = request.groups.map((g) => `${g.heading}:\n${g.texts.map((t) => `${++n}. ${t}`).join("\n")}`).join("\n\n");
+	// Told the count: a model left to it writes a row per idea in a passage, not one per passage.
+	const rows = n === 1 ? "exactly 1 row" : `exactly ${n} rows, one for each numbered passage`;
 	return {
 		systemPrompt: SYSTEM,
-		messages: [{ role: "user", content: `Their note:\n${request.note}\n\n${groups}\n\nThe labels, in the language of their note:`, timestamp: Date.now() }],
+		messages: [{ role: "user", content: `Their note:\n${request.note}\n\n${groups}\n\nThe labels, in the language of their note, with ${rows}:`, timestamp: Date.now() }],
 	};
 }
 
@@ -93,7 +95,7 @@ export async function writeLabels(
 	signal: AbortSignal,
 ): Promise<{ labels: Labels; usage: LabelCost }> {
 	const rows = request.groups.reduce((sum, g) => sum + g.texts.length, 0);
-	const message = await complete(model, labelContext(request), { maxTokens: 120 + 40 * rows, temperature: 0, signal });
+	const message = await complete(model, labelContext(request), { maxTokens: 200 + 60 * rows, temperature: 0, signal });
 	const u = message.usage;
 	const usage = { input: u.input + u.cacheRead + u.cacheWrite, output: u.output, cost: u.cost.total };
 	if (message.stopReason !== "stop") return { labels: {}, usage };
