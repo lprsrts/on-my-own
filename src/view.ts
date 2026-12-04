@@ -1,7 +1,7 @@
 // How the room, the record and the guide's answers are put in front of the person. Only frontends import this.
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { Understanding } from "./graph.ts";
 import type { Ledger } from "./ledger.ts";
 import { PhotonImage, resize, SamplingFilter } from "@silvia-odwyer/photon-node";
@@ -141,15 +141,24 @@ export function viewableImage(file: string): Uint8Array | undefined {
 	}
 }
 
-/** Writes the page region of a PDF passage as a PNG under the room's data and returns it with its path. */
+/**
+ * The page region of a PDF passage as a PNG, kept under the room's data, with its path. A region drawn before is read
+ * back: its name comes from the passage's unit ids, which change with its text, and its lines.
+ */
 export function pageImage(room: Room, p: Shown, o: Extract<Origin, { kind: "pdf" }>): { png: Uint8Array; file: string } {
+	const file = renderFile(room, p);
+	if (existsSync(file)) return { png: readFileSync(file), file };
 	const png = renderLines(readFileSync(o.file), o.page, p.startLine, p.endLine);
-	const dir = join(room.data, "renders");
-	mkdirSync(dir, { recursive: true, mode: 0o700 });
-	const file = join(dir, `${createHash("sha256").update(`${refKey(p.ref)} ${p.startLine}-${p.endLine}`).digest("hex").slice(0, 16)}.png`);
+	mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
 	writeFileSync(file, png, { mode: 0o600 });
 	return { png, file };
 }
+
+/** Whether a PDF passage's page region was drawn before, so showing it again costs no drawing. */
+export const pageDrawn = (room: Room, p: Shown): boolean => existsSync(renderFile(room, p));
+
+const renderFile = (room: Room, p: Shown) =>
+	join(room.data, "renders", `${createHash("sha256").update(`${refKey(p.ref)} ${p.startLine}-${p.endLine}`).digest("hex").slice(0, 16)}.png`);
 
 /** The record's counts in one line. */
 export function recordLine(ledger: Ledger, understanding: Understanding): string {

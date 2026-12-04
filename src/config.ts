@@ -38,6 +38,8 @@ export interface Config {
 	thinking?: { map?: ThinkingLevel; judge?: ThinkingLevel; transcribe?: ThinkingLevel };
 	/** "system" (default), "dark" or "light". */
 	theme?: string;
+	/** "fullscreen" (default): omo scrolls the whole record itself. "inline": in the terminal's scrollback. */
+	screen?: string;
 	/** This installation's id, given to sign-ins that ask for one. */
 	deviceId?: string;
 	/** Whether the guide may search for sources outside the folder when omo starts. */

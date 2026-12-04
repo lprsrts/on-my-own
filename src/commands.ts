@@ -145,6 +145,8 @@ export function slashCommands(guide: Guide): SlashCommand[] {
 		{ name: "judgements", description: "Review judged notes" },
 		{ name: "record", description: "Show your record" },
 		{ name: "data", description: "Manage stored data" },
+		{ name: "fullscreen", description: "Show the whole record, scrolling, with the prompt below it" },
+		{ name: "inline", description: "Draw in the terminal's own scrollback" },
 		{ name: "quit", description: "Quit" },
 	];
 }

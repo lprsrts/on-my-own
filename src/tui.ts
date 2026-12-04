@@ -26,14 +26,18 @@ import {
 	Text,
 	truncateToWidth,
 	type TUI,
+	TuiAltScreen,
 	TuiMainScreen,
+	isViewportTUI,
+	ScrollView,
+	VStack,
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { createAuth } from "./auth.ts";
 import { droppedFiles, escapePath, type FileSpan, fileSpans, replaceFiles } from "./media.ts";
-import { Border, ChoiceSelector, ModelSelector, ThinkingSelector, UserMessage, VerdictSelector } from "./components.ts";
-import { dataDir, readConfig } from "./config.ts";
+import { Border, ChoiceSelector, ModelSelector, openInBrowser, ThinkingSelector, UserMessage, VerdictSelector } from "./components.ts";
+import { dataDir, readConfig, updateConfig } from "./config.ts";
 import type { Scope } from "./choices.ts";
 import {
 	CommandCompletion,
@@ -60,7 +64,7 @@ import type { LabelRequest, Labels } from "./labels.ts";
 import type { Survey } from "./room.ts";
 import { deleteAside, deleteStore, formatBytes, setAside, storeBytes, viewStore } from "./store.ts";
 import { createTheme, keyHint, type Paint, themeMode } from "./theme.ts";
-import { firstLine, groupPlaces, inlineMarkdown, isMarkdown, label, mark, origin, type Place, placeOf, placeOfRead, PLAIN, pageImage, recordLine, textFragmentLink, viewableImage } from "./view.ts";
+import { firstLine, groupPlaces, inlineMarkdown, isMarkdown, label, mark, origin, type Place, placeOf, placeOfRead, PLAIN, pageDrawn, pageImage, recordLine, textFragmentLink, viewableImage } from "./view.ts";
 
 /** What plain text typed at the prompt is taken as. Shift+tab cycles through these. */
 const INPUTS = ["query", "note", "source"] as const;
@@ -92,6 +96,9 @@ const quoted = (inner: Component, bar: Paint): Component => ({
 	invalidate: () => inner.invalidate(),
 });
 
+/** An image drawn in the terminal, kept so that it can be sent to the terminal again. */
+type Picture = (png: Uint8Array, size?: ConstructorParameters<typeof Image>[3]) => Image;
+
 /** A grey that reads on a dark and on a light terminal, whose own background colour is not known. */
 const FORMULA_COLOR = "#9e9e9e";
 /** Lines of text one ex stands for, with half as much again so that indices in a tall formula stay readable. */
@@ -101,14 +108,14 @@ const ROWS_PER_EX = 1.5 / 2.2;
 class Formula implements Component {
 	private shown: Component;
 	private drawn = false;
-	constructor(piece: Extract<Piece, { kind: "formula" }>, tui: TUI, dim: Paint) {
+	constructor(piece: Extract<Piece, { kind: "formula" }>, tui: TUI, picture: Picture) {
 		this.shown = new Text(piece.source, 1, 0);
 		if (!getCapabilities().images) return;
 		void formulaImage(piece.tex, FORMULA_COLOR)
 			.then((image) => {
 				if (!image) return;
 				const rows = Math.max(1, Math.round(image.heightEx * ROWS_PER_EX));
-				this.shown = new Image(Buffer.from(image.png).toString("base64"), "image/png", { fallbackColor: dim }, { maxHeightCells: rows, maxWidthCells: 200 });
+				this.shown = picture(image.png, { maxHeightCells: rows, maxWidthCells: 200 });
 				this.drawn = true;
 				tui.requestRender();
 			})
@@ -147,11 +154,24 @@ class StatusLine implements Component {
 	invalidate(): void {}
 }
 
+/**
+ * How omo is drawn. fullscreen: in the terminal's alternate screen, where omo owns a scrolling view of the whole
+ * record, passages and pages included, under a fixed header and above a fixed prompt. inline: in the terminal's own
+ * scrollback, which keeps what scrolled off as it was drawn and cannot draw it again.
+ */
+export type Screen = "fullscreen" | "inline";
+/** config.json's screen, fullscreen unless it says inline. */
+export const screenOf = (config: { screen?: string }): Screen => (config.screen === "inline" ? "inline" : "fullscreen");
+
 interface TuiOptions {
 	session: Session;
 	onQuit(): void;
 	/** Called after the screen is put away when the store changed under the open folder: open it again. */
 	onReopen?(): void;
+	/** Called after the screen is put away when the person picks the other screen: start again on it. */
+	onSwitch?(screen: Screen): void;
+	/** By default config.json's. */
+	screen?: Screen;
 	/** The terminal to draw on. Defaults to the process's own. */
 	terminal?: Terminal;
 }
@@ -328,8 +348,13 @@ export function startTui(options: TuiOptions): Tui {
 	const { markdown, dim, bold: strong } = theme;
 
 	const terminal = options.terminal ?? new ProcessTerminal();
+	const screen = options.screen ?? screenOf(readConfig());
 	// pi-tui writes a crash log here when a line is wider than the terminal.
-	const tui: TUI = new TuiMainScreen(terminal, undefined, join(dataDir(), "logs"));
+	const logs = join(dataDir(), "logs");
+	const tui: TUI =
+		screen === "fullscreen"
+			? new TuiAltScreen(terminal, undefined, logs, { mouse: true, wheelScrollLines: "auto", openUrl: openInBrowser })
+			: new TuiMainScreen(terminal, undefined, logs);
 	const log = new Container();
 	const listHolder = new Container();
 	const statusHolder = new Container();
@@ -342,15 +367,42 @@ export function startTui(options: TuiOptions): Tui {
 	const folder = tilde(root);
 	terminal.setTitle(`omo · ${folder}`);
 	const count = session.workspace.sources;
-	tui.addChild(oneLine((width) => {
+	const header = oneLine((width) => {
 		const rest = ` · ${count} ${count === 1 ? "source" : "sources"}`;
 		return dim(`omo · ${middleCut(folder, width - 2 - visibleWidth(`omo · ${rest}`))}${rest}`);
-	}));
-	tui.addChild(log);
-	tui.addChild(listHolder);
-	tui.addChild(statusHolder);
-	tui.addChild(editorHolder);
-	tui.addChild(status);
+	});
+	// Fullscreen redraws a resized screen from a clear one, and Ghostty's clear throws away the images sent to it, which
+	// pi-tui then only places again: drawn anew, every image is sent again.
+	const pictures = new Set<Image>();
+	const picture: Picture = (png, size) => {
+		const image = new Image(Buffer.from(png).toString("base64"), "image/png", { fallbackColor: dim }, size);
+		pictures.add(image);
+		return image;
+	};
+	let size = "";
+	const resent = (inner: Component): Component => ({
+		render(width) {
+			const now = `${terminal.columns}x${terminal.rows}`;
+			if (size && now !== size) for (const image of pictures) image.invalidate();
+			size = now;
+			return inner.render(width);
+		},
+		invalidate: () => inner.invalidate(),
+	});
+	if (isViewportTUI(tui)) {
+		// Fullscreen: the header stays at the top and the prompt at the bottom; the record scrolls between them.
+		const bottom = new Container();
+		for (const part of [listHolder, statusHolder, editorHolder, status]) bottom.addChild(part);
+		tui.setLayoutRoot(
+			new VStack([
+				{ component: header, basis: "auto" },
+				{ component: new ScrollView(resent(log), { follow: "end", primary: true }), basis: 0, grow: 1, minSize: 1 },
+				{ component: bottom, basis: "auto", shrink: 1, minSize: 1 },
+			]),
+		);
+	} else {
+		for (const part of [header, log, listHolder, statusHolder, editorHolder, status]) tui.addChild(part);
+	}
 	editorHolder.addChild(editor);
 	tui.setFocus(editor);
 
@@ -418,7 +470,31 @@ export function startTui(options: TuiOptions): Tui {
 	 * The passage as it is put on screen: its origin as a link, then the source itself. A local text file is shown
 	 * with its line numbers, a web page behind a bar, a PDF page as the page itself.
 	 */
-	function passageView(item: PathItem): Component[] {
+	/**
+	 * Pages of the record drawn after the screen is up, latest first, so a long record opens at once. Each shows its
+	 * text until its page is drawn.
+	 */
+	const toDraw: (() => void)[] = [];
+	let drawing = false;
+	const drawLater = (job: () => void) => {
+		toDraw.push(job);
+		if (drawing) return;
+		drawing = true;
+		const next = () => {
+			const job = toDraw.pop();
+			if (!job || closed) {
+				drawing = false;
+				return;
+			}
+			job();
+			setImmediate(next);
+		};
+		setImmediate(next);
+	};
+	/** Set once the screen is put away: nothing more is drawn. */
+	let closed = false;
+
+	function passageView(item: PathItem, later = false): Component[] {
 		const p = item.passage;
 		const from = origin(room, p);
 		if (from.kind === "text") {
@@ -434,7 +510,7 @@ export function startTui(options: TuiOptions): Tui {
 			for (const piece of splitFormulas(p.text)) {
 				if (piece.kind === "text" && piece.text.trim() === "") continue;
 				if (body.children.length) body.addChild(new Spacer(1));
-				body.addChild(piece.kind === "formula" ? new Formula(piece, tui, dim) : new Markdown(inlineFormulas(subSup(piece.text)), 1, 0, markdown));
+				body.addChild(piece.kind === "formula" ? new Formula(piece, tui, picture) : new Markdown(inlineFormulas(subSup(piece.text)), 1, 0, markdown));
 			}
 			return [header, quoted(body, markdown.quoteBorder)];
 		}
@@ -442,18 +518,30 @@ export function startTui(options: TuiOptions): Tui {
 		// An image source is shown as itself: the text the guide searched was read from it by a model.
 		if (from.kind === "image") {
 			const png = getCapabilities().images ? viewableImage(from.file) : undefined;
-			return png ? [header, new Image(Buffer.from(png).toString("base64"), "image/png", { fallbackColor: dim })] : [header];
+			return png ? [header, picture(png)] : [header];
 		}
 		// PDF text loses formulas and layout, so show the page itself where the terminal can; the header opens the page.
 		const text = quoted(new Text(p.text, 1, 0), markdown.quoteBorder);
 		if (!getCapabilities().images) return [header, text];
-		try {
-			const { png } = pageImage(room, { ...p, ref: item.ref }, from);
-			// As wide as the terminal: pi-tui's own limit is 60 columns.
-			return [header, new Image(Buffer.from(png).toString("base64"), "image/png", { fallbackColor: dim }, { maxWidthCells: Number.MAX_SAFE_INTEGER })];
-		} catch {
-			return [header, text];
-		}
+		const shown = { ...p, ref: item.ref };
+		const page = (): Component => {
+			try {
+				const { png } = pageImage(room, shown, from);
+				// As wide as the terminal: pi-tui's own limit is 60 columns.
+				return picture(png, { maxWidthCells: Number.MAX_SAFE_INTEGER });
+			} catch {
+				return text;
+			}
+		};
+		if (!later || pageDrawn(room, shown)) return [header, page()];
+		const holder = new Container();
+		holder.addChild(text);
+		drawLater(() => {
+			holder.clear();
+			holder.addChild(page());
+			tui.requestRender();
+		});
+		return [header, holder];
 	}
 
 	function showPaths(passages: PathItem[]): void {
@@ -799,6 +887,42 @@ export function startTui(options: TuiOptions): Tui {
 	}
 
 	/**
+	 * Fullscreen: the folder's whole record as it happened. Each query under the way it was on, every passage read as
+	 * it was shown, every note in full, and each judgement's answer.
+	 */
+	function showRecord(): void {
+		const here = new Set(ledger.history().map((v) => v.query.id));
+		const seen = new Set<string>();
+		let current: string | undefined;
+		for (const e of ledger.events) {
+			if (e.kind === "query") {
+				if (e.folder !== ledger.folder || e.id === current) continue;
+				current = e.id;
+				entry();
+				// A query met before is one gone back to: from a detour, with /back, or from /history.
+				if (seen.has(e.id)) log.addChild(new Text(dim(`back to: ${e.text}`), 1, 0));
+				else log.addChild(new Text(dim(`── ${day(e.at)} · ${ledger.trail(e.id).map((q) => q.text).join(" › ")}`), 1, 0));
+				seen.add(e.id);
+				continue;
+			}
+			if ((e.kind !== "read" && e.kind !== "note" && e.kind !== "judged") || !e.query || !here.has(e.query)) continue;
+			if (e.kind === "read") {
+				const passage = catalog.passage(e.path);
+				if (!passage) continue;
+				log.addChild(new Spacer(1));
+				for (const part of passageView({ ref: e.path, passage, first: false }, true)) log.addChild(part);
+			} else if (e.kind === "note") {
+				log.addChild(new Spacer(1));
+				log.addChild(new UserMessage(`✎ ${e.text}`, theme));
+			} else {
+				const count = e.supports.length + e.opposes.length + e.missing.length;
+				const verdict = ledger.verdictOf(e.id);
+				log.addChild(new Text(dim(`judgement ${verdict ? verdictLine(count - verdict.rejects.length, count) : "open"}`), 1, 0));
+			}
+		}
+	}
+
+	/**
 	 * /history: every query of this folder as a tree, each detour under the query it was typed on the way to; latest
 	 * first at every level. Picking one shows it and takes it up again.
 	 */
@@ -989,11 +1113,17 @@ export function startTui(options: TuiOptions): Tui {
 
 	function quit(then = options.onQuit): void {
 		loader?.stop();
-		// Only the history stays in the terminal: the prompt, its menu, the path list and the status line go.
-		for (const holder of [listHolder, statusHolder, editorHolder]) holder.clear();
-		tui.removeChild(status);
-		tui.renderNow();
-		tui.stop();
+		closed = true;
+		if (screen === "fullscreen") {
+			// The terminal is left as it was before omo, as a pager leaves it: the record is in omo, not the scrollback.
+			tui.stop({ preserveScreen: true });
+		} else {
+			// Only the history stays in the terminal: the prompt, its menu, the path list and the status line go.
+			for (const holder of [listHolder, statusHolder, editorHolder]) holder.clear();
+			tui.removeChild(status);
+			tui.renderNow();
+			tui.stop();
+		}
 		terminal.setTitle("");
 		then();
 	}
@@ -1110,6 +1240,15 @@ export function startTui(options: TuiOptions): Tui {
 			dataCommand();
 		} else if (command === "/history" && !running) {
 			historyCommand();
+		} else if ((command === "/fullscreen" || command === "/inline") && !argument && !running) {
+			const want: Screen = command === "/fullscreen" ? "fullscreen" : "inline";
+			updateConfig((config) => {
+				config.screen = want;
+			});
+			if (want === screen) return say(`already ${want}`);
+			if (!options.onSwitch) return say(`${want} from the next start`);
+			const onSwitch = options.onSwitch;
+			quit(() => onSwitch(want));
 		} else if (command === "/back" && !running) {
 			const from = ledger.currentQuery();
 			if (!from?.parent) return say("not on a detour");
@@ -1226,11 +1365,15 @@ export function startTui(options: TuiOptions): Tui {
 		tui.requestRender();
 	};
 
-	// The folder opens with its latest queries in short, and the paths of the last one still to read.
+	// The folder opens with its record, and the paths of the last query still to read. Fullscreen holds the whole
+	// record as it was read; inline, the terminal keeps it, so only the latest queries are given, in short.
 	const visits = ledger.history();
-	const earlier = visits.length - RECENT_QUERIES;
-	if (earlier > 0) log.addChild(new Text(dim(`${earlier} earlier ${earlier === 1 ? "query" : "queries"} · /history`), 1, 0));
-	for (const v of visits.slice(-RECENT_QUERIES)) showVisit(v);
+	if (screen === "fullscreen") showRecord();
+	else {
+		const earlier = visits.length - RECENT_QUERIES;
+		if (earlier > 0) log.addChild(new Text(dim(`${earlier} earlier ${earlier === 1 ? "query" : "queries"} · /history`), 1, 0));
+		for (const v of visits.slice(-RECENT_QUERIES)) showVisit(v);
+	}
 	const open = visits.length ? session.offer() : [];
 	if (open.length) {
 		found = open.length;

@@ -28,7 +28,7 @@ test("/login walks the method menu and provider list; /logout reports an empty s
 	const runtime = await createRuntime({ dir: process.env.OMO_DIR!, authContext: env() });
 	const session = createSession({ workspace, runtime, configDir: process.env.OMO_DIR! });
 	const terminal = new FakeTerminal();
-	const { tui } = startTui({ session, onQuit: () => {}, terminal });
+	const { tui } = startTui({ screen: "inline", session, onQuit: () => {}, terminal });
 	const screen = () => stripTerminalSequences(tui.render(100).join("\n"));
 	const pause = () => new Promise((r) => setTimeout(r, 40));
 	const enter = async (text: string) => {

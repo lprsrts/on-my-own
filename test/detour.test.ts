@@ -91,7 +91,7 @@ test("on screen: a detour is named and marked, finishing it goes back, /back lea
 		calls(...offer({ paths: [ohm, series] })),
 	]);
 	const terminal = new FakeTerminal();
-	const { tui, idle } = startTui({ session, onQuit: () => {}, terminal });
+	const { tui, idle } = startTui({ screen: "inline", session, onQuit: () => {}, terminal });
 	const screen = () => stripTerminalSequences(tui.render(110).join("\n"));
 	const settle = async () => {
 		await new Promise((r) => setTimeout(r, 30));

@@ -39,7 +39,7 @@ test("a query shows paths, reading one opens the next, a note is judged, the mod
 
 	const terminal = new FakeTerminal();
 	let quit = false;
-	const { tui, idle } = startTui({ session, onQuit: () => (quit = true), terminal });
+	const { tui, idle } = startTui({ screen: "inline", session, onQuit: () => (quit = true), terminal });
 	assert.deepEqual(terminal.titles, [`omo · ${root}`]);
 	const screen = (width = 100) => stripTerminalSequences(tui.render(width).join("\n"));
 	const press = async (key: string) => {
@@ -205,7 +205,7 @@ test("a task stopped at the turn limit says so and still shows the paths within 
 	const read = calls(["read", { path: "kirchhoff.md", limit: 1 }]);
 	faux.setResponses([calls(...offer({ paths: [voltageLaw] })), read, read]);
 	const terminal = new FakeTerminal();
-	const { tui, idle } = startTui({ session, onQuit: () => {}, terminal });
+	const { tui, idle } = startTui({ screen: "inline", session, onQuit: () => {}, terminal });
 	const enter = async (text: string) => {
 		for (const ch of text) terminal.type(ch);
 		terminal.type("\r");
@@ -241,7 +241,7 @@ test("in note mode a dropped file is transcribed into the prompt in its place, a
 	const dropped = `\x1b[200~${memo.replaceAll(" ", "\\ ")}\x1b[201~`;
 
 	const terminal = new FakeTerminal();
-	const { tui, idle } = startTui({ session, onQuit: () => {}, terminal });
+	const { tui, idle } = startTui({ screen: "inline", session, onQuit: () => {}, terminal });
 	const screen = () => stripTerminalSequences(tui.render(100).join("\n"));
 	const settle = async () => {
 		await new Promise((r) => setTimeout(r, 20));
@@ -291,7 +291,7 @@ test("typing on the path list starts a note, and a file dropped in source mode i
 		calls(["judge_claim", { supports: [], contradicts: [], missing: [] }]),
 	]);
 	const terminal = new FakeTerminal();
-	const { tui, idle } = startTui({ session, onQuit: () => {}, terminal });
+	const { tui, idle } = startTui({ screen: "inline", session, onQuit: () => {}, terminal });
 	const screen = () => stripTerminalSequences(tui.render(100).join("\n"));
 	const settle = async () => {
 		await new Promise((r) => setTimeout(r, 20));
@@ -331,7 +331,7 @@ test("tab on the path list writes a note on that passage, and /judgements change
 		calls(["judge_claim", { supports: [voltageLaw], contradicts: [], missing: [] }]),
 	]);
 	const terminal = new FakeTerminal();
-	const { tui, idle } = startTui({ session, onQuit: () => {}, terminal });
+	const { tui, idle } = startTui({ screen: "inline", session, onQuit: () => {}, terminal });
 	const screen = () => stripTerminalSequences(tui.render(120).join("\n"));
 	const settle = async () => {
 		await new Promise((r) => setTimeout(r, 30));
@@ -381,7 +381,7 @@ test("/data shows what omo keeps; a new record sets this one aside and opens aga
 	let reopened = 0;
 	const begin = () => {
 		const terminal = new FakeTerminal();
-		const { tui } = startTui({ session, onQuit: () => {}, onReopen: () => reopened++, terminal });
+		const { tui } = startTui({ screen: "inline", session, onQuit: () => {}, onReopen: () => reopened++, terminal });
 		const screen = () => stripTerminalSequences(tui.render(120).join("\n"));
 		const press = async (keys: string) => {
 			terminal.type(keys);
@@ -472,7 +472,7 @@ test("empty enter does nothing; a folder opened again shows its history and its 
 	const { session, faux, workspace } = await fauxSession({ configDir: mkdtempSync(join(tmpdir(), "omo-tui-reopen-")) });
 	faux.setResponses([calls(...offer({ paths: [voltageLaw] }))]);
 	const terminal = new FakeTerminal();
-	const { tui, idle } = startTui({ session, onQuit: () => {}, terminal });
+	const { tui, idle } = startTui({ screen: "inline", session, onQuit: () => {}, terminal });
 	const settle = async () => {
 		await new Promise((r) => setTimeout(r, 20));
 		await idle();
@@ -495,7 +495,7 @@ test("empty enter does nothing; a folder opened again shows its history and its 
 	const reopened = await openWorkspace({ root: workspace.root, data: workspace.data });
 	const { session: again } = await fauxSession({ workspace: reopened, configDir: mkdtempSync(join(tmpdir(), "omo-tui-reopen-")) });
 	const next = new FakeTerminal();
-	const { tui: shown } = startTui({ session: again, onQuit: () => {}, terminal: next });
+	const { tui: shown } = startTui({ screen: "inline", session: again, onQuit: () => {}, terminal: next });
 	const screen = stripTerminalSequences(shown.render(100).join("\n"));
 	assert.match(screen, /── \d{4}-\d\d-\d\d · Why do series resistors add\?/);
 	assert.doesNotMatch(screen, /earlier quer/);
@@ -534,7 +534,7 @@ test("the question about a note shows fixed words first, then the title and row 
 		),
 	]);
 	const terminal = new FakeTerminal();
-	const { tui } = startTui({ session, onQuit: () => {}, terminal });
+	const { tui } = startTui({ screen: "inline", session, onQuit: () => {}, terminal });
 	const screen = () => stripTerminalSequences(tui.render(110).join("\n"));
 	const wait = () => new Promise((r) => setTimeout(r, 50));
 	for (const ch of "/note Series resistors share the voltage equally.") terminal.type(ch);
@@ -569,7 +569,7 @@ test("tool lines name sources only; a judgement is rejected by choice or esc, an
 		judge,
 	]);
 	const terminal = new FakeTerminal();
-	const { tui, idle } = startTui({ session, onQuit: () => {}, terminal });
+	const { tui, idle } = startTui({ screen: "inline", session, onQuit: () => {}, terminal });
 	const screen = () => stripTerminalSequences(tui.render(100).join("\n"));
 	const wait = () => new Promise((r) => setTimeout(r, 50));
 	const type = (text: string) => {
@@ -628,7 +628,7 @@ test("a folder opens with its last ten queries in short: places read, notes in f
 	workspace.ledger.add({ kind: "judged", id: "j", note, supports: [ref], opposes: [], missing: [ref], query: workspace.ledger.currentQuery()?.id });
 	workspace.ledger.add({ kind: "verdict", judgement: "j", rejects: [ref] });
 
-	const { tui } = startTui({ session, onQuit: () => {}, terminal: new FakeTerminal() });
+	const { tui } = startTui({ screen: "inline", session, onQuit: () => {}, terminal: new FakeTerminal() });
 	const screen = stripTerminalSequences(tui.render(100).join("\n"));
 	assert.match(screen, /1 earlier query · \/history/);
 	const lines = screen.split("\n").map((line) => line.trimEnd());

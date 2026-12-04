@@ -3,13 +3,13 @@
 // the store changes under it (/data).
 import { resolve } from "node:path";
 import { styleText } from "node:util";
-import { configDir, dataDir } from "./config.ts";
+import { configDir, dataDir, readConfig } from "./config.ts";
 import { RecordError } from "./ledger.ts";
 import { createRuntime } from "./models.ts";
 import { createSession, openWorkspace, type Workspace } from "./session.ts";
 import { setAside } from "./store.ts";
 import { surveyFolder, tooMuch } from "./room.ts";
-import { askToSetAside, askWhichFolder, startTui } from "./tui.ts";
+import { askToSetAside, askWhichFolder, type Screen, screenOf, startTui } from "./tui.ts";
 
 const dim = (s: string) => styleText("dim", s, { stream: process.stderr });
 const fail = (error: unknown): never => {
@@ -56,7 +56,15 @@ for (;;) {
 			return fail(error);
 		}
 	})();
-	const next = await new Promise<"quit" | "reopen">((done) => startTui({ session, onQuit: () => done("quit"), onReopen: () => done("reopen") }));
+	// Switching screens starts the TUI again on the same session, so nothing under way in the folder is lost.
+	type Next = "quit" | "reopen" | Screen;
+	let next: Next = screenOf(readConfig());
+	while (next === "fullscreen" || next === "inline") {
+		const screen: Screen = next;
+		next = await new Promise<Next>((done) =>
+			startTui({ session, screen, onQuit: () => done("quit"), onReopen: () => done("reopen"), onSwitch: (to) => done(to) }),
+		);
+	}
 	await session.dispose();
 	if (next === "quit") process.exit(0);
 }
