@@ -64,7 +64,13 @@ export interface Turn {
 /** How much of each passage the first-screen preview quotes. */
 const PREVIEW_QUOTE = 160;
 
-/** The guide's assumptions about what the person knows, which offer_paths checks the first screen against. */
+/**
+ * The guide's assumptions about what the person knows, which offer_paths checks the first screen against.
+ *
+ * Its lists of objects are where models write broken arguments: Claude would start the JSON of `knows` and fall into
+ * its own markup inside it (`{"knows": \n<parameter name="what">...`), which no parser takes. Where the model can, its
+ * arguments are sampled against the schema (strict tool use), so they always parse and match it.
+ */
 export function assumeReaderTool(turn: Turn) {
 	const item = Type.Object({
 		what: Type.String({ minLength: 1, description: "A term, quantity, method or result of the field" }),
@@ -78,6 +84,7 @@ export function assumeReaderTool(turn: Turn) {
 		label: READER_TOOL,
 		description: "Say what you take the person to know and to lack for what they are after, each with its evidence. Required before offer_paths.",
 		parameters: Type.Object({ knows: Type.Array(item), lacks: Type.Array(item) }),
+		constrainedSampling: { type: "json_schema", strict: "prefer" },
 		async execute(_id, params) {
 			turn.reader = params;
 			return { content: [{ type: "text", text: "Recorded." }], details: undefined };

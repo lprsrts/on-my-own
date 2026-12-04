@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import {
 	type AssistantMessage,
@@ -6,13 +8,15 @@ import {
 	type FauxResponseStep,
 	getCurrentTools,
 	getOverflowPatterns,
+	InMemoryCredentialStore,
 	isContextOverflow,
 	isRetryableAssistantError,
 	type RegisterFauxProviderOptions,
 } from "@earendil-works/pi-ai";
 import { createGuide, type GuideEvent, type GuidePolicy } from "../src/guide.ts";
 import type { Outside } from "../src/guide-tools.ts";
-import { accept, calls, articleWorkspace, fauxRuntime, fauxSession, offer, passage, shown } from "./faux.ts";
+import { createRuntime } from "../src/models.ts";
+import { accept, calls, articleWorkspace, env, fauxRuntime, fauxSession, offer, passage, shown, temp } from "./faux.ts";
 
 async function setup(o: { policy?: Partial<GuidePolicy>; faux?: RegisterFauxProviderOptions } = {}) {
 	const { runtime, faux } = await fauxRuntime(undefined, o.faux);
@@ -60,6 +64,61 @@ test("a task that reads and offers ends done, with each tool told and the usage 
 	assert.ok(run.usage.input > 0 && run.usage.output > 0);
 	assert.deepEqual([run.model, run.thinking], ["faux/m", "off"]);
 	assert.equal(guide.busy, undefined);
+});
+
+test("a refused call tells why: assumptions given flat, outside their lists, are refused and given again", async () => {
+	const { faux, guide, input, events, on } = await setup();
+	// As Claude wrote them in a live map: one assumption's fields where the lists of them belong.
+	faux.setResponses([calls(["assume_reader", { what: "Voltmeter as an instrument name", evidence: "assumed" }]), offerKirchhoff]);
+	const run = await guide.map(input, on);
+	assert.equal(run.outcome.kind, "done");
+	assert.deepEqual(run.tools, ["assume_reader", "assume_reader", "offer_paths", "offer_paths"]);
+	const ends = events.filter((e) => e.type === "tool_end");
+	assert.deepEqual(
+		ends.map((e) => e.error),
+		[true, false, false, false],
+	);
+	assert.match(ends[0].reason ?? "", /Validation failed for tool "assume_reader":\n {2}- knows: missing\n {2}- lacks: missing/);
+	assert.ok(ends.slice(1).every((e) => e.reason === undefined));
+});
+
+test("assume_reader asks for strict tool use, so Claude's arguments are sampled to its schema", async () => {
+	let body: { tools?: { name: string; strict?: boolean; input_schema: Record<string, unknown> }[] } = {};
+	const server = createServer((req, res) => {
+		let text = "";
+		req.on("data", (chunk) => (text += chunk));
+		req.on("end", () => {
+			body = JSON.parse(text);
+			res.writeHead(400, { "content-type": "application/json" });
+			res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "seen" } }));
+		});
+	});
+	await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+	try {
+		const runtime = await createRuntime({ dir: temp("settings"), authContext: env({ ANTHROPIC_API_KEY: "test-key" }), credentials: new InMemoryCredentialStore() });
+		const claude = runtime.model("anthropic", "claude-opus-5-5");
+		assert.ok(claude);
+		const workspace = await articleWorkspace();
+		const guide = createGuide({
+			room: workspace.room.dir,
+			streamFn: runtime.streamFn,
+			catalog: workspace.catalog,
+			understanding: workspace.understanding,
+			sessionId: "test-session",
+			policy: { retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 } },
+		});
+		const model = { ...claude, baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+		const run = await guide.map({ model, thinking: "off", record: "nothing yet", query: "Why do series resistors add?" });
+		assert.equal(run.outcome.kind, "failed");
+		const reader = body.tools?.find((t) => t.name === "assume_reader");
+		assert.equal(reader?.strict, true);
+		const item = { type: "object", properties: { what: { type: "string" }, evidence: { type: "string" } }, required: ["what", "evidence"], additionalProperties: false };
+		const list = { type: "array", items: item };
+		const shape = (schema: unknown): unknown => JSON.parse(JSON.stringify(schema, (key, value) => (key === "description" || key === "minLength" ? undefined : value)));
+		assert.deepEqual(shape(reader?.input_schema), { type: "object", properties: { knows: list, lacks: list }, required: ["knows", "lacks"], additionalProperties: false });
+	} finally {
+		server.close();
+	}
 });
 
 test("a reply in text only ends the task with no answer", async () => {

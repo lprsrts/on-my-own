@@ -231,7 +231,8 @@ export type Judged = Judgement & { rejects?: Ref[] };
 export type GuideEvent =
 	/** where: the sources a call looks at, worked out by omo from its arguments; never words the model wrote. */
 	| { type: "tool"; task: Task; id: string; name: string; where?: string }
-	| { type: "tool_end"; task: Task; id: string; error: boolean }
+	/** reason: why a call failed, as the guide was told it, for the developer; it may quote what the model wrote. */
+	| { type: "tool_end"; task: Task; id: string; error: boolean; reason?: string }
 	| { type: "retry"; task: Task; attempt: number; max: number; delayMs: number; error: string }
 	| { type: "tool_limit"; task: Task };
 
@@ -300,6 +301,14 @@ export function whereOf(name: string, args: Record<string, unknown> | undefined)
 		}
 	}
 	return undefined;
+}
+
+/** The text a failed tool call returned to the model: a validation error, a refusal or what the tool threw. */
+function failure(result: unknown): string | undefined {
+	const content = (result as { content?: unknown } | undefined)?.content;
+	if (!Array.isArray(content)) return undefined;
+	const text = content.flatMap((c: { type?: string; text?: unknown }) => (c?.type === "text" && typeof c.text === "string" ? [c.text] : [])).join("\n");
+	return text || undefined;
 }
 
 export function createGuide(setup: GuideSetup): Guide {
@@ -379,7 +388,8 @@ export function createGuide(setup: GuideSetup): Guide {
 				const where = whereOf(event.toolName, event.args);
 				onEvent?.({ type: "tool", task, id: event.toolCallId, name: event.toolName, ...(where && { where }) });
 			} else if (event.type === "tool_execution_end") {
-				onEvent?.({ type: "tool_end", task, id: event.toolCallId, error: event.isError });
+				const reason = event.isError ? failure(event.result) : undefined;
+				onEvent?.({ type: "tool_end", task, id: event.toolCallId, error: event.isError, ...(reason && { reason }) });
 			} else if (event.type === "message_end") {
 				if (event.message.role !== "assistant") return;
 				const u = event.message.usage;
