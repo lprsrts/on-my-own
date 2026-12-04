@@ -142,6 +142,7 @@ export function slashCommands(guide: Guide): SlashCommand[] {
 		{ name: "logout", description: "Sign out" },
 		{ name: "history", description: "Show and continue an earlier query" },
 		{ name: "back", description: "Leave this detour for the query it came from" },
+		{ name: "check", description: "Check the note left unchecked when omo was quit" },
 		{ name: "judgements", description: "Review judged notes" },
 		{ name: "record", description: "Show your record" },
 		{ name: "data", description: "Manage stored data" },

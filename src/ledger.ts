@@ -1,7 +1,7 @@
 // The person's one append-only record, in their store: what they asked, were shown, read and wrote in their own
 // words, across every folder they open. Pointers are refs: unit ids, which outlive edits to the sources.
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, truncateSync } from "node:fs";
+import { appendFileSync, closeSync, copyFileSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Need, PassageState, Restate, Understanding } from "./graph.ts";
 import type { ThinkingLevel } from "./models.ts";
@@ -49,7 +49,14 @@ export interface Visit {
 	entries: Extract<LedgerEvent, { kind: "read" | "note" | "judged" }>[];
 }
 
-export type LedgerEvent =
+/**
+ * Every event but the first line, a source and a unit is written with the key of the folder it was written in, so
+ * a folder's part of the record can be told apart and deleted. Events from before this lack it: whose they are is
+ * worked out from the query before them (see owners).
+ */
+export type LedgerEvent = Recorded & { folder?: string };
+
+type Recorded =
 	// The first line: the format, and the normalization unit ids were made with.
 	| { kind: "ledger"; at: string; v: number; norm: number }
 	// A source as first seen with this text: where it is (a real path or an address) and its path in the folder.
@@ -88,7 +95,7 @@ export type LedgerEvent =
 	// usage limit, a failed request) rather than the program or the model's answer failing.
 	| ({ kind: "failed"; at: string; task: "map" | "judge" | "transcribe"; error: string; provider: boolean } & Spent);
 
-/** An event before it is given its time. */
+/** An event before it is given its time and the folder it was written in. */
 export type NewEvent<E = LedgerEvent> = E extends unknown ? Omit<E, "at"> : never;
 type Query = Extract<LedgerEvent, { kind: "query" }>;
 
@@ -116,6 +123,165 @@ export function refsOf(event: NewEvent): Ref[] {
 	return [];
 }
 
+/** Events about sources, not about what was done in a folder: kept while anything left points at them. */
+const GLOBAL = new Set<LedgerEvent["kind"]>(["ledger", "source", "unit"]);
+
+/** Whose an event is: the folder it was written in and the query it was under. */
+export interface Owner {
+	folder?: string;
+	query?: string;
+}
+
+/**
+ * Whose each event is, by index. A query is its folder's; what names a query (a map, a read, a note, a judgement) is
+ * that query's; a verdict is its judgement's. Anything else (what was offered, fetched, transcribed, or failed) is
+ * under the query last written in its folder before it, or, written before events carried their folder, the query
+ * last written before it at all.
+ */
+export function owners(events: readonly LedgerEvent[]): (Owner | undefined)[] {
+	const folderOf = new Map<string, string | undefined>();
+	const judged = new Map<string, Owner>();
+	const lastIn = new Map<string | undefined, string>();
+	let last: Owner = {};
+	return events.map((e) => {
+		if (GLOBAL.has(e.kind)) return undefined;
+		if (e.kind === "query") {
+			folderOf.set(e.id, e.folder);
+			lastIn.set(e.folder, e.id);
+			last = { folder: e.folder, query: e.id };
+			return last;
+		}
+		if (e.kind === "verdict") return judged.get(e.judgement) ?? { folder: e.folder };
+		if ((e.kind === "mapped" || e.kind === "read" || e.kind === "note" || e.kind === "judged") && e.query) {
+			const owner = { folder: folderOf.has(e.query) ? folderOf.get(e.query) : e.folder, query: e.query };
+			if (e.kind === "judged") judged.set(e.id, owner);
+			return owner;
+		}
+		const owner = e.folder !== undefined ? { folder: e.folder, query: lastIn.get(e.folder) } : last;
+		if (e.kind === "judged") judged.set(e.id, owner);
+		return owner;
+	});
+}
+
+/** What a change to the record keeps: each event as it stays, or nothing to leave it out. */
+export type Change = (event: LedgerEvent, owner: Owner | undefined) => LedgerEvent | undefined;
+
+/** Leaves out a folder's queries and everything done under them. */
+export const forgetFolder =
+	(folder: string): Change =>
+	(e, owner) =>
+		owner && owner.folder === folder ? undefined : e;
+
+/** Leaves out these queries and everything done under them, with the judgements of notes written under them. */
+export const forgetQueries =
+	(ids: ReadonlySet<string>): Change =>
+	(e, owner) =>
+		owner?.query !== undefined && ids.has(owner.query) ? undefined : e;
+
+/** Leaves out a note, its judgements and their verdicts, and what was read from its files. */
+export function forgetNote(events: readonly LedgerEvent[], id: string): Change {
+	const note = events.find((e) => e.kind === "note" && e.id === id);
+	const from = note?.kind === "note" ? note.from : undefined;
+	const judgements = new Set(events.flatMap((e) => (e.kind === "judged" && e.note === id ? [e.id] : [])));
+	return (e) => {
+		if (e.kind === "note" && e.id === id) return undefined;
+		if (e.kind === "judged" && e.note === id) return undefined;
+		if (e.kind === "verdict" && judgements.has(e.judgement)) return undefined;
+		if (e.kind === "transcribed" && from !== undefined && e.id === from) return undefined;
+		return e;
+	};
+}
+
+/** Gives a folder's part of the record to another key: the folder was moved, and is the same folder. */
+export const moveFolder =
+	(from: string, to: string): Change =>
+	(e) =>
+		e.folder === from ? { ...e, folder: to } : e;
+
+/**
+ * The events a change keeps, with the sources and the text of units that nothing kept points at any more left out
+ * too: deleted is deleted, quotes of the sources included.
+ */
+export function applyChange(events: readonly LedgerEvent[], change: Change): LedgerEvent[] {
+	const who = owners(events);
+	const kept = events.flatMap((e, i) => (GLOBAL.has(e.kind) ? [e] : (change(e, who[i]) ?? [])));
+	const units = new Set(kept.flatMap((e) => (GLOBAL.has(e.kind) ? [] : refsOf(e).flat())));
+	const sources = new Set([...units].map(sourceOfUnit));
+	for (const e of kept) if (e.kind === "fetched" && e.source) sources.add(e.source);
+	return kept.filter((e) => (e.kind === "unit" ? units.has(e.id) : e.kind === "source" ? sources.has(e.id) : true));
+}
+
+/** Parses a record's lines; a last line cut off mid-append is left out. */
+export function parseRecord(text: string): LedgerEvent[] {
+	const lines = text.split("\n");
+	const torn = !text.endsWith("\n");
+	return lines.flatMap((line, index) => {
+		if (!line.trim()) return [];
+		try {
+			return [JSON.parse(line) as LedgerEvent];
+		} catch (error) {
+			if (torn && index === lines.length - 1) return [];
+			throw new RecordError(`Line ${index + 1} of your record is broken: ${error instanceof Error ? error.message : String(error)}.`);
+		}
+	});
+}
+
+const BACKUPS = "backups";
+/** Daily copies of the record kept. */
+const BACKUPS_KEPT = 7;
+
+/**
+ * Rewrites the record in the store with a change, for good: a new file put in place of the old in one rename, then
+ * the daily copies, which still hold what was left out, are deleted and one copy of the new record is made. Another
+ * omo appending meanwhile is not lost: what it added to the old file is read and the change made again. Returns how
+ * many events were left out.
+ */
+export function rewriteRecord(data: string, change: Change): number {
+	const file = join(data, "ledger.jsonl");
+	let removed = 0;
+	for (let attempt = 0; attempt < 5; attempt++) {
+		const fd = openSync(file, "r");
+		try {
+			const size = fstatSync(fd).size;
+			const bytes = Buffer.alloc(size);
+			readSync(fd, bytes, 0, size, 0);
+			const events = parseRecord(bytes.toString("utf8"));
+			const kept = applyChange(events, change);
+			removed += events.length - kept.length;
+			const next = `${file}.${process.pid}.new`;
+			writeFileSync(next, kept.map((e) => `${JSON.stringify(e)}\n`).join(""), { mode: 0o600 });
+			const out = openSync(next, "r");
+			fsyncSync(out);
+			closeSync(out);
+			renameSync(next, file);
+			// Nothing appended to the old file since it was read: done. Otherwise what was appended goes on the new
+			// file, and the change is made again.
+			const grown = fstatSync(fd).size;
+			if (grown === size) break;
+			const extra = Buffer.alloc(grown - size);
+			readSync(fd, extra, 0, extra.length, size);
+			appendFileSync(file, extra);
+		} finally {
+			closeSync(fd);
+		}
+	}
+	rmSync(join(data, BACKUPS), { recursive: true, force: true });
+	backUp(data);
+	return removed;
+}
+
+/** Copies the record once a day into the store's backups, keeping the last BACKUPS_KEPT days. */
+export function backUp(data: string, today = new Date().toISOString().slice(0, 10)): void {
+	const file = join(data, "ledger.jsonl");
+	if (!existsSync(file)) return;
+	const dir = join(data, BACKUPS);
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
+	const copy = join(dir, `ledger-${today}.jsonl`);
+	if (!existsSync(copy)) copyFileSync(file, copy);
+	const copies = readdirSync(dir).filter((n) => /^ledger-\d{4}-\d{2}-\d{2}\.jsonl$/.test(n)).sort();
+	for (const old of copies.slice(0, -BACKUPS_KEPT)) rmSync(join(dir, old));
+}
+
 /** The record cannot be read: another version of omo wrote it, or a line in it is broken. The app offers to set it aside. */
 export class RecordError extends Error {}
 
@@ -137,6 +303,7 @@ export class Ledger {
 		if (existsSync(this.file) && statSync(this.file).size > 0) this.load(readFileSync(this.file));
 		// Empty, or only a first line cut off mid-append and dropped: a new record.
 		if (this.events.length === 0) this.write([{ kind: "ledger", at: new Date().toISOString(), v: LEDGER_VERSION, norm: NORM }]);
+		backUp(data);
 		const header = this.events[0];
 		if (header?.kind !== "ledger" || header.v !== LEDGER_VERSION) {
 			const v = header?.kind === "ledger" ? header.v : undefined;
@@ -180,7 +347,8 @@ export class Ledger {
 	}
 
 	add(event: NewEvent): void {
-		const full = { ...event, at: new Date().toISOString() } as LedgerEvent;
+		const stamp = this.folder && !GLOBAL.has(event.kind) && { folder: this.folder };
+		const full = { ...event, at: new Date().toISOString(), ...stamp } as LedgerEvent;
 		this.write([full]);
 		this.onAdd?.(full);
 	}

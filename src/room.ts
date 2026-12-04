@@ -49,7 +49,9 @@ interface WebEntry extends Identity {
 	view: string;
 }
 
-interface Manifest {
+export interface Manifest {
+	/** The folder's real path, so the store can name it. Missing in manifests from before it was kept. */
+	root?: string;
 	local: Record<string, LocalEntry>;
 	web: Record<string, WebEntry>;
 }
@@ -81,7 +83,7 @@ function pageViews(dir: string, view: string): string[] {
 }
 
 /** A manifest, or nothing when it is missing or cut off: it is a cache, which sync rebuilds. */
-function readManifest(file: string): Manifest | undefined {
+export function readManifest(file: string): Manifest | undefined {
 	try {
 		return JSON.parse(readFileSync(file, "utf8")) as Manifest;
 	} catch {
@@ -90,7 +92,7 @@ function readManifest(file: string): Manifest | undefined {
 }
 
 /** A folder's part of the store, keyed by the folder's real path. */
-const stateDirOf = (data: string, realRoot: string) => join(data, "folders", createHash("sha256").update(realRoot).digest("hex").slice(0, 16));
+export const stateDirOf = (data: string, realRoot: string) => join(data, "folders", createHash("sha256").update(realRoot).digest("hex").slice(0, 16));
 
 /** Files and folders a sources folder's reading copies leave out. */
 const leftOut = (name: string, directory: boolean) => name.startsWith(".") || (directory && SKIP_DIRS.has(name));
@@ -481,7 +483,7 @@ export class Room {
 	/** Written whole and then renamed into place, so a crash mid-write leaves the old manifest, not a torn one. */
 	private save(): void {
 		const temp = `${this.manifestFile}.${process.pid}`;
-		writeFileSync(temp, JSON.stringify(this.manifest, null, 1), PRIVATE_FILE);
+		writeFileSync(temp, JSON.stringify({ ...this.manifest, root: this.realRoot }, null, 1), PRIVATE_FILE);
 		renameSync(temp, this.manifestFile);
 	}
 }

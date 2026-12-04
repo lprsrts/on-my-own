@@ -142,8 +142,8 @@ export function viewableImage(file: string): Uint8Array | undefined {
 }
 
 /**
- * The page region of a PDF passage as a PNG, kept under the room's data, with its path. A region drawn before is read
- * back: its name comes from the passage's unit ids, which change with its text, and its lines.
+ * The page region of a PDF passage as a PNG, kept in the folder's part of the store, with its path. A region drawn
+ * before is read back: its name comes from the passage's unit ids, which change with its text, and its lines.
  */
 export function pageImage(room: Room, p: Shown, o: Extract<Origin, { kind: "pdf" }>): { png: Uint8Array; file: string } {
 	const file = renderFile(room, p);
@@ -158,7 +158,7 @@ export function pageImage(room: Room, p: Shown, o: Extract<Origin, { kind: "pdf"
 export const pageDrawn = (room: Room, p: Shown): boolean => existsSync(renderFile(room, p));
 
 const renderFile = (room: Room, p: Shown) =>
-	join(room.data, "renders", `${createHash("sha256").update(`${refKey(p.ref)} ${p.startLine}-${p.endLine}`).digest("hex").slice(0, 16)}.png`);
+	join(room.stateDir, "renders", `${createHash("sha256").update(`${refKey(p.ref)} ${p.startLine}-${p.endLine}`).digest("hex").slice(0, 16)}.png`);
 
 /** The record's counts in one line. */
 export function recordLine(ledger: Ledger, understanding: Understanding): string {

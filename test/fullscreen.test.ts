@@ -136,3 +136,16 @@ test("a resized screen sends its page images again: Ghostty forgets them when pi
 		setCapabilities(before);
 	}
 });
+
+test("reopened, a folder goes on where it was left: a note typed on the paths is about the passage read last", async () => {
+	const { workspace, session } = await fauxSession();
+	const ref = (p: typeof ohm) => (workspace.catalog.snap({ file: p.file, startLine: p.start_line, endLine: p.end_line }) as { ref: Ref }).ref;
+	session.recordMap("why do voltages add?", { paths: [ref(voltageLaw), ref(ohm)], needs: [], restates: [] });
+	session.read(ref(ohm));
+	const { tui, terminal, frame } = open(session);
+	terminal.type("\x1b[B"); // down to the paths
+	terminal.type("I");
+	assert.match(frame().join("\n"), /── note on ohm\.md:3 /);
+	tui.stop({ preserveScreen: true });
+	await session.dispose();
+});

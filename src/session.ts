@@ -130,6 +130,10 @@ export interface Session {
 	 * about: the passage it was written on, such as one the person says they already know.
 	 */
 	note(text: string, o: { approve: Approve; from?: { id: string; text: string }; about?: Ref }): Promise<NoteResult>;
+	/** The latest note of this folder that has no judgement: written before omo was quit while it was being judged. */
+	unchecked(): { id: string; text: string } | undefined;
+	/** Has the guide judge a note already in the record, as note does a new one. */
+	check(noteId: string, o: { approve: Approve }): Promise<NoteResult>;
 	/** The judgements of notes that point into this folder, latest first, each with the person's verdict now. */
 	judgements(): JudgementItem[];
 	/** Replaces the person's verdict on a judgement: every passage of it counts except these. Returns what is offered now. */
@@ -294,6 +298,29 @@ export function createSession(options: SessionOptions): Session {
 			takeUp(parent);
 		}
 		return offer();
+	};
+
+	/** Has the guide judge a note in the record and puts its judgement to the person. */
+	const judgeNote = (noteId: string, text: string, about: Ref | undefined, approve: Approve): Promise<NoteResult> => {
+		const asked = ledger.currentQuery();
+		const way = ledger.query(asked?.parent);
+		const on = about && catalog.locate(about);
+		return runTask("judge", (chosen) => guide.judge({ ...common(chosen), note: text, query: asked?.text, ...(way && { on: way.text }), about: on ? locatorId(on) : undefined, approve }, emit), (run) => {
+			if (!ran(run.outcome)) return { noteId, run, paths: [] };
+			const judged = run.outcome.kind === "done" ? run.outcome.value : undefined;
+			first = [];
+			if (judged) {
+				const { rejects, ...judgement } = judged;
+				const id = uuidv7();
+				add({ kind: "judged", id, note: noteId, ...judgement, query: asked?.id, usage: run.usage, model: run.model, thinking: run.thinking });
+				if (rejects) {
+					ledger.add({ kind: "verdict", judgement: id, rejects });
+					const rejected = new Set(rejects.map(refKey));
+					first = uniqueRefs([...judgement.opposes, ...judgement.missing]).filter((ref) => !rejected.has(refKey(ref)));
+				}
+			}
+			return { noteId, run, paths: settle() };
+		});
 	};
 
 	const choice = (task: Task) => choose(task, runtime, configDir, overrides);
@@ -461,26 +488,19 @@ export function createSession(options: SessionOptions): Session {
 		async note(text, { approve, from, about }) {
 			if (busy) throw new Error("the guide is working");
 			if (about) ledger.noteUnits(catalog, [about]);
-			const noteId = ledger.recordNote(text, from, about);
-			const asked = ledger.currentQuery();
-			const way = ledger.query(asked?.parent);
-			const on = about && catalog.locate(about);
-			return runTask("judge", (chosen) => guide.judge({ ...common(chosen), note: text, query: asked?.text, ...(way && { on: way.text }), about: on ? locatorId(on) : undefined, approve }, emit), (run) => {
-				if (!ran(run.outcome)) return { noteId, run, paths: [] };
-				const judged = run.outcome.kind === "done" ? run.outcome.value : undefined;
-				first = [];
-				if (judged) {
-					const { rejects, ...judgement } = judged;
-					const id = uuidv7();
-					add({ kind: "judged", id, note: noteId, ...judgement, query: asked?.id, usage: run.usage, model: run.model, thinking: run.thinking });
-					if (rejects) {
-						ledger.add({ kind: "verdict", judgement: id, rejects });
-						const rejected = new Set(rejects.map(refKey));
-						first = uniqueRefs([...judgement.opposes, ...judgement.missing]).filter((ref) => !rejected.has(refKey(ref)));
-					}
-				}
-				return { noteId, run, paths: settle() };
-			});
+			return judgeNote(ledger.recordNote(text, from, about), text, about, approve);
+		},
+		unchecked() {
+			const judged = new Set(ledger.events.flatMap((e) => (e.kind === "judged" ? [e.note] : [])));
+			const here = new Set(ledger.history().map((v) => v.query.id));
+			const last = ledger.events.findLast((e) => e.kind === "note" && e.query !== undefined && here.has(e.query));
+			return last?.kind === "note" && !judged.has(last.id) ? { id: last.id, text: last.text } : undefined;
+		},
+		async check(noteId, { approve }) {
+			if (busy) throw new Error("the guide is working");
+			const note = ledger.events.find((e) => e.kind === "note" && e.id === noteId);
+			if (note?.kind !== "note") throw new Error("no such note");
+			return judgeNote(noteId, note.text, note.about, approve);
 		},
 		resume(query) {
 			if (busy) throw new Error("the guide is working");

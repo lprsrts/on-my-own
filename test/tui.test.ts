@@ -364,6 +364,10 @@ test("tab on the path list writes a note on that passage, and /judgements change
 	assert.match(screen(), /Judged notes[\s\S]*accepted · Around a loop the voltages add to zero\./);
 	terminal.type("\r");
 	await settle();
+	// A note picked can have its answer changed, or be deleted.
+	assert.match(screen(), /→ Change your answer[\s\S]*Delete the note and its judgement/);
+	terminal.type("\r");
+	await settle();
 	assert.match(screen(), new RegExp(String.raw`Change your answer\?[\s\S]*→ ✓ says the same · ${V}[\s\S]*esc keep`));
 	terminal.type(" ");
 	terminal.type("\r");
@@ -398,8 +402,9 @@ test("/data shows what omo keeps; a new record sets this one aside and opens aga
 	await first.command("/data");
 	assert.match(first.screen(), /data: \S+ · \d+ (B|KB|MB)/);
 	assert.match(first.screen(), /record: \d+ entries since \d{4}-\d\d-\d\d/);
-	assert.match(first.screen(), /Data[\s\S]*→ Start a new record \(this one is set aside\)[\s\S]*Delete all data[\s\S]*esc back/);
+	assert.match(first.screen(), /Data[\s\S]*→ Folders: see and delete what is kept of each[\s\S]*Start a new record \(this one is set aside\)[\s\S]*Delete copies nothing uses[\s\S]*Delete all data[\s\S]*esc back/);
 	assert.doesNotMatch(first.screen(), /Delete set-aside records/);
+	await first.press("\x1b[B");
 	await first.press("\r");
 	assert.equal(reopened, 1);
 	assert.deepEqual(viewStore(dir).aside.length, 1);
@@ -409,11 +414,13 @@ test("/data shows what omo keeps; a new record sets this one aside and opens aga
 	await second.command("/data");
 	assert.match(second.screen(), /set aside: 1 record/);
 	await second.press("\x1b[B");
+	await second.press("\x1b[B");
 	await second.press("\r");
 	assert.match(second.screen(), /Delete set-aside records\? This cannot be undone\.[\s\S]*→ Cancel/);
 	await second.press("\r"); // Cancel
 	assert.equal(viewStore(dir).aside.length, 1);
 	await second.command("/data");
+	await second.press("\x1b[B");
 	await second.press("\x1b[B");
 	await second.press("\r");
 	await second.press("\x1b[B");
@@ -510,6 +517,10 @@ test("empty enter does nothing; a folder opened again shows its history and its 
 	if (!/History/.test(view())) next.type("\r");
 	await new Promise((r) => setTimeout(r, 20));
 	assert.match(view(), /History[\s\S]*→ \d{4}-\d\d-\d\d · Why do series resistors add\? · 0 read, 0 notes[\s\S]*esc back/);
+	next.type("\r");
+	await new Promise((r) => setTimeout(r, 20));
+	// A query picked can be continued, or deleted.
+	assert.match(view(), /→ Continue it[\s\S]*Delete this query, with what was read and written under it/);
 	next.type("\r");
 	await new Promise((r) => setTimeout(r, 20));
 	assert.equal(view().match(/· Why do series resistors add\?/g)?.length, 2);

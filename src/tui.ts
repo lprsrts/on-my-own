@@ -5,9 +5,9 @@
 // are shown by what they did, in fixed words, and the sources they look at, never by what the model wrote in them; its
 // judgement of a note is shown as the passages it points at, for the person to keep or reject one by one.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, sep } from "node:path";
+import { basename, join, sep } from "node:path";
 import {
 	type Component,
 	Container,
@@ -58,11 +58,11 @@ import { type Approve, type Judgement, TASKS, type Task, type TaskRun } from "./
 import { type Ref, refKey } from "./units.ts";
 import { formulaImage, inlineFormulas, type Piece, splitFormulas, subSup } from "./math.ts";
 import type { ChatModel, ThinkingLevel } from "./models.ts";
-import type { Visit } from "./ledger.ts";
+import { forgetNote, forgetQueries, owners, rewriteRecord, type Visit } from "./ledger.ts";
 import type { JudgementItem, PathItem, Session } from "./session.ts";
 import type { LabelRequest, Labels } from "./labels.ts";
 import type { Survey } from "./room.ts";
-import { deleteAside, deleteStore, formatBytes, setAside, storeBytes, viewStore } from "./store.ts";
+import { deleteAside, deleteFolder, deleteStore, deleteUnused, type FolderInfo, formatBytes, listFolders, type Moved, setAside, storeBytes, viewStore } from "./store.ts";
 import { createTheme, keyHint, type Paint, themeMode } from "./theme.ts";
 import { firstLine, groupPlaces, inlineMarkdown, isMarkdown, label, mark, origin, type Place, placeOf, placeOfRead, PLAIN, pageDrawn, pageImage, recordLine, textFragmentLink, viewableImage } from "./view.ts";
 
@@ -282,6 +282,32 @@ export function askToSetAside(problem: string, terminal: Terminal = new ProcessT
 			choices: ["Set aside", "Quit"],
 			theme,
 			cancel: "quit",
+			onSelect: (_, index) => answer(index === 0),
+			onCancel: () => answer(false),
+		});
+		tui.addChild(choose);
+		tui.setFocus(choose);
+		tui.start();
+	});
+}
+
+/** Before the folder opens: whether it is a folder omo knew elsewhere, moved here, whose history goes on here. */
+export function askMoved(moved: Moved, terminal: Terminal = new ProcessTerminal()): Promise<boolean> {
+	const theme = createTheme(themeMode(readConfig().theme));
+	const tui = new TuiMainScreen(terminal);
+	return new Promise((resolve) => {
+		const answer = (go: boolean) => {
+			tui.stop();
+			resolve(go);
+		};
+		const was = moved.root ? tilde(moved.root) : "a folder whose path omo did not keep";
+		const history = moved.queries ? `its history (${count(moved.queries, "query", "queries")}) goes on here` : "its copies are used here";
+		tui.addChild(new Text(theme.dim(`${count(moved.found, "file")} of ${count(moved.files, "file")} here were in ${was}, which is gone.`), 1, 0));
+		const choose = new ChoiceSelector({
+			title: `Is this that folder, moved? If so, ${history}.`,
+			choices: ["Yes, it moved here", "No, this is another folder"],
+			theme,
+			cancel: "no",
 			onSelect: (_, index) => answer(index === 0),
 			onCancel: () => answer(false),
 		});
@@ -828,7 +854,8 @@ export function startTui(options: TuiOptions): Tui {
 	/** The passage a note being written is about: one the person says they know, or the one they just read. */
 	let about: PathItem | undefined;
 	// Only what the person keeps of a judgement changes what is offered next.
-	const note = (text: string) =>
+	/** Writes a note and has it judged; given a note already in the record, has that one judged. */
+	const note = (text: string, recorded?: string) =>
 		run("checking", async () => {
 			listHolder.clear();
 			list = undefined;
@@ -838,7 +865,7 @@ export function startTui(options: TuiOptions): Tui {
 			about = undefined;
 			judging = text;
 			const before = ledger.currentQuery()?.id;
-			const { run: task, paths } = await session.note(text, { approve, from, about: on?.ref });
+			const { run: task, paths } = recorded ? await session.check(recorded, { approve }) : await session.note(text, { approve, from, about: on?.ref });
 			if (!answered(task)) return;
 			const judged = task?.outcome.kind === "done" ? task.outcome.value : undefined;
 			if (judged && judged.supports.length + judged.opposes.length + judged.missing.length === 0) {
@@ -854,7 +881,24 @@ export function startTui(options: TuiOptions): Tui {
 		const count = (j: JudgementItem) => j.supports.length + j.opposes.length + j.missing.length;
 		const stands = (j: JudgementItem) => (j.rejects ? verdictLine(count(j) - j.rejects.length, count(j)) : "open");
 		const choices = items.map((j) => `${day(j.at)} · ${stands(j)} · ${short(j.note)}`);
-		show(new ChoiceSelector({ title: "Judged notes", choices, theme, onSelect: (_, index) => reviseJudgement(items[index]), onCancel: restore }));
+		show(new ChoiceSelector({ title: "Judged notes", choices, theme, onSelect: (_, index) => judgementDialog(items[index]), onCancel: restore }));
+	}
+
+	/** A judged note picked in /judgements: change the answer to its judgement, or delete the note with it. */
+	function judgementDialog(j: JudgementItem): void {
+		const choices: [string, () => void][] = [
+			["Change your answer", () => reviseJudgement(j)],
+			[
+				"Delete the note and its judgement",
+				() =>
+					confirmDelete(`your note "${short(j.note)}"`, () => {
+						const note = ledger.events.find((e) => e.kind === "judged" && e.id === j.id);
+						if (note?.kind === "judged") rewriteRecord(session.workspace.data, forgetNote(ledger.events, note.note));
+						quit(options.onReopen ?? options.onQuit);
+					}),
+			],
+		];
+		show(new ChoiceSelector({ title: short(j.note), choices: choices.map(([c]) => c), theme, cancel: "back", onSelect: (_, i) => choices[i][1](), onCancel: judgementsCommand }));
 	}
 
 	/**
@@ -884,6 +928,24 @@ export function startTui(options: TuiOptions): Tui {
 			}
 		}
 		showReads();
+	}
+
+	/**
+	 * The passage read last in this folder, as a note typed next is about it: none once a query not typed before
+	 * followed it, as a new search leaves nothing just read. Going back to a query keeps it.
+	 */
+	function readLast(): PathItem | undefined {
+		const here = new Set(ledger.history().map((v) => v.query.id));
+		const seen = new Set<string>();
+		let last: Ref | undefined;
+		for (const e of ledger.events) {
+			if (e.kind === "query" && e.folder === ledger.folder) {
+				if (!seen.has(e.id)) last = undefined;
+				seen.add(e.id);
+			} else if (e.kind === "read" && e.query && here.has(e.query)) last = e.path;
+		}
+		const passage = last && catalog.passage(last);
+		return last && passage ? { ref: last, passage, first: false } : undefined;
 	}
 
 	/**
@@ -942,13 +1004,47 @@ export function startTui(options: TuiOptions): Tui {
 				choices,
 				theme,
 				cancel: "back",
-				onSelect: (_, index) => {
-					const v = visits[index].visit;
+				onSelect: (_, index) => queryDialog(visits[index].visit),
+				onCancel: restore,
+			}),
+		);
+	}
+
+	/** A query picked in /history: take it up again, or delete it with the detours made from it. */
+	function queryDialog(v: Visit): void {
+		const detours = ledger.history().filter((d) => d.query.id !== v.query.id && ledger.trail(d.query.id).some((q) => q.id === v.query.id));
+		const ids = new Set([v.query.id, ...detours.map((d) => d.query.id)]);
+		const what = detours.length ? `this query and its ${detours.length === 1 ? "detour" : `${detours.length} detours`}` : "this query";
+		const choices: [string, () => void][] = [
+			[
+				"Continue it",
+				() => {
 					restore();
 					showVisit(v);
 					found = ledger.pathsOf(v.query.id).length;
 					showPaths(session.resume(v.query.id));
 				},
+			],
+			[
+				`Delete ${what}, with what was read and written under ${detours.length ? "them" : "it"}`,
+				() =>
+					confirmDelete(`${what}: "${short(v.query.text)}"`, () => {
+						rewriteRecord(session.workspace.data, forgetQueries(ids));
+						quit(options.onReopen ?? options.onQuit);
+					}),
+			],
+		];
+		show(new ChoiceSelector({ title: short(v.query.text), choices: choices.map(([c]) => c), theme, cancel: "back", onSelect: (_, i) => choices[i][1](), onCancel: historyCommand }));
+	}
+
+	/** Asks before deleting from the record for good. */
+	function confirmDelete(what: string, then: () => void): void {
+		show(
+			new ChoiceSelector({
+				title: `Delete ${what}? It goes from your record for good, with what it showed you understand.`,
+				choices: ["Cancel", "Delete"],
+				theme,
+				onSelect: (_, index) => (index === 1 ? then() : restore()),
 				onCancel: restore,
 			}),
 		);
@@ -1111,9 +1207,28 @@ export function startTui(options: TuiOptions): Tui {
 		else say(`no level "${term}" for ${scopeLabel(scope)}; try ${levels.join(", ")}`);
 	}
 
+	/** Words left in the prompt, kept in the folder's part of the store until it opens again. */
+	const draftFile = join(room.stateDir, "draft.json");
+	function keepDraft(): void {
+		const text = editor.getText();
+		if (text.trim()) writeFileSync(draftFile, JSON.stringify({ text, mode }), { mode: 0o600 });
+		else rmSync(draftFile, { force: true });
+	}
+	function readDraft(): { text: string; mode: InputMode } | undefined {
+		try {
+			const draft = JSON.parse(readFileSync(draftFile, "utf8")) as { text?: unknown; mode?: unknown };
+			rmSync(draftFile, { force: true });
+			const mode = INPUTS.find((m) => m === draft.mode) ?? "query";
+			return typeof draft.text === "string" && draft.text.trim() ? { text: draft.text, mode } : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
 	function quit(then = options.onQuit): void {
 		loader?.stop();
 		closed = true;
+		keepDraft();
 		if (screen === "fullscreen") {
 			// The terminal is left as it was before omo, as a pager leaves it: the record is in omo, not the scrollback.
 			tui.stop({ preserveScreen: true });
@@ -1157,41 +1272,84 @@ export function startTui(options: TuiOptions): Tui {
 					onCancel: restore,
 				}),
 			);
+		const action = (label: string, then: () => void): [string, () => void][] => [[label, then]];
 		const actions: [string, () => void][] = [
+			...action("Folders: see and delete what is kept of each", () => foldersDialog()),
 			// An empty record has nothing to set aside.
 			...(ledger.events.length > 1
-				? ([
-						[
-							"Start a new record (this one is set aside)",
-							() => {
-								setAside(dir);
-								reopen();
-							},
-						],
-					] as [string, () => void][])
+				? action("Start a new record (this one is set aside)", () => {
+						setAside(dir);
+						reopen();
+					})
 				: []),
 			...(store.aside.length
-				? ([
-						[
-							`Delete set-aside records (${formatBytes(asideBytes)})`,
-							() =>
-								confirm("set-aside records", () => {
-									deleteAside(dir);
-									restore();
-									say("deleted set-aside records");
-								}),
-						],
-					] as [string, () => void][])
+				? action(`Delete set-aside records (${formatBytes(asideBytes)})`, () =>
+						confirm("set-aside records", () => {
+							deleteAside(dir);
+							restore();
+							say("deleted set-aside records");
+						}),
+					)
 				: []),
-			[
-				"Delete all data",
-				() =>
-					confirm("all data", () => {
-						deleteStore(dir);
-						reopen();
-					}),
-			],
+			...action("Delete copies nothing uses (old page images, unused web pages and note files)", () => {
+				restore();
+				void deleteUnused(dir).then((bytes) => say(`deleted copies nothing used · ${formatBytes(bytes)} freed`));
+			}),
+			...action("Delete all data", () =>
+				confirm("all data", () => {
+					deleteStore(dir);
+					reopen();
+				}),
+			),
 		];
+		/** Every folder the store knows; one picked offers to delete its history, or everything kept of it. */
+		const foldersDialog = () => {
+			restore();
+			const counting = new Text(dim("counting what each folder keeps…"), 1, 0);
+			log.addChild(counting);
+			tui.requestRender();
+			const folders = listFolders(dir, ledger.events);
+			void Promise.all(folders.map((f) => storeBytes(join(dir, "folders", f.key)))).then((sizes) => {
+				log.removeChild(counting);
+				const here = basename(room.stateDir);
+				const n = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+				const choices = folders.map((f, i) => {
+					const where = f.root ? tilde(f.root) : `a folder whose path is not known (${f.key})`;
+					const what = [n(f.queries, "query", "queries"), `${f.reads} read`, n(f.notes, "note")].join(", ");
+					const state = f.key === here ? " · open now" : f.root && !f.exists ? " · gone" : "";
+					return `${where}${state} · ${what}${f.used ? ` · ${day(f.used)}` : ""}${f.copies ? ` · ${formatBytes(sizes[i])}` : ""}`;
+				});
+				show(
+					new ChoiceSelector({
+						title: "Folders, the one used last first",
+						choices,
+						theme,
+						cancel: "back",
+						onSelect: (_, index) => folderDialog(folders[index], sizes[index]),
+						onCancel: restore,
+					}),
+				);
+			});
+		};
+		const folderDialog = (f: FolderInfo, bytes: number) => {
+			const name = f.root ? tilde(f.root) : "this folder";
+			// What it understood counts in every folder, so deleting it is felt everywhere.
+			const done = (what: string, removed: number) => {
+				log.addChild(new Text(dim(`deleted ${what} of ${name} · ${removed} ${removed === 1 ? "entry" : "entries"} of the record`), 1, 0));
+				reopen();
+			};
+			const choices: [string, () => void][] = [
+				...(f.queries + f.reads + f.notes > 0
+					? action("Delete its history: its queries, what was read and written in it, and what that showed you understand", () =>
+							confirm(`the history of ${name}`, () => done("the history", deleteFolder(dir, f.key, "history"))),
+						)
+					: []),
+				...action(`Delete its history and its copies${f.copies ? ` (${formatBytes(bytes)})` : ""}`, () =>
+					confirm(`everything kept of ${name}`, () => done("everything kept", deleteFolder(dir, f.key, "all"))),
+				),
+			];
+			show(new ChoiceSelector({ title: name, choices: choices.map(([label]) => label), theme, cancel: "back", onSelect: (_, index) => choices[index][1](), onCancel: foldersDialog }));
+		};
 		show(new ChoiceSelector({ title: "Data", choices: actions.map(([label]) => label), theme, cancel: "back", onSelect: (_, index) => actions[index][1](), onCancel: restore }));
 	}
 
@@ -1249,6 +1407,12 @@ export function startTui(options: TuiOptions): Tui {
 			if (!options.onSwitch) return say(`${want} from the next start`);
 			const onSwitch = options.onSwitch;
 			quit(() => onSwitch(want));
+		} else if (command === "/check" && !running) {
+			const left = session.unchecked();
+			if (!left) return say("every note is checked");
+			entry();
+			log.addChild(new UserMessage(`✎ ${left.text}`, theme));
+			note(left.text, left.id);
 		} else if (command === "/back" && !running) {
 			const from = ledger.currentQuery();
 			if (!from?.parent) return say("not on a detour");
@@ -1374,7 +1538,19 @@ export function startTui(options: TuiOptions): Tui {
 		if (earlier > 0) log.addChild(new Text(dim(`${earlier} earlier ${earlier === 1 ? "query" : "queries"} · /history`), 1, 0));
 		for (const v of visits.slice(-RECENT_QUERIES)) showVisit(v);
 	}
+	// What was typed here before comes back with ↑, the latest first; words left in the prompt at quitting are put back.
+	const who = owners(ledger.events);
+	for (const [i, e] of ledger.events.entries()) if ((e.kind === "query" || e.kind === "note") && who[i]?.folder === ledger.folder) editor.addToHistory(e.text);
+	const draft = readDraft();
+	if (draft) {
+		mode = draft.mode;
+		editor.setText(draft.text);
+	}
+	const left = session.unchecked();
+	if (left) log.addChild(new Text(dim(`your note "${short(left.text)}" was not checked · /check checks it now`), 1, 0));
 	const open = visits.length ? session.offer() : [];
+	// Continued where it was left: a note typed now is about what was read last.
+	lastRead = readLast();
 	if (open.length) {
 		found = open.length;
 		showPaths(open);

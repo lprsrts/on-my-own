@@ -7,9 +7,9 @@ import { configDir, dataDir, readConfig } from "./config.ts";
 import { RecordError } from "./ledger.ts";
 import { createRuntime } from "./models.ts";
 import { createSession, openWorkspace, type Workspace } from "./session.ts";
-import { setAside } from "./store.ts";
+import { adoptMoved, findMoved, setAside } from "./store.ts";
 import { surveyFolder, tooMuch } from "./room.ts";
-import { askToSetAside, askWhichFolder, type Screen, screenOf, startTui } from "./tui.ts";
+import { askMoved, askToSetAside, askWhichFolder, type Screen, screenOf, startTui } from "./tui.ts";
 
 const dim = (s: string) => styleText("dim", s, { stream: process.stderr });
 const fail = (error: unknown): never => {
@@ -31,6 +31,14 @@ const root = await (async () => {
 		folder = chosen;
 	}
 })().catch(fail);
+
+// A folder omo has not seen may be one it knew elsewhere, moved here: its history goes on here if the person says so.
+try {
+	const moved = findMoved(root, dataDir());
+	if (moved && (await askMoved(moved))) adoptMoved(root, dataDir(), moved.key);
+} catch (error) {
+	if (!(error instanceof RecordError)) fail(error);
+}
 
 /** The folder opened; a record omo cannot read is set aside first if the person says so. */
 async function open(): Promise<Workspace> {
