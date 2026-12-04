@@ -83,7 +83,7 @@ export async function fauxSession(o: {
 	workspace?: Workspace;
 	faux?: RegisterFauxProviderOptions;
 	overrides?: Overrides;
-} & Partial<Pick<SessionOptions, "outside" | "search" | "guide" | "configDir">> = {}) {
+} & Partial<Pick<SessionOptions, "outside" | "search" | "guide" | "configDir" | "labels">> = {}) {
 	const made = await fauxRuntime(o.configDir, o.faux);
 	const workspace = o.workspace ?? (await articleWorkspace());
 	const session = createSession({
@@ -94,6 +94,8 @@ export async function fauxSession(o: {
 		// Off unless a test turns it on, so no test searches the web.
 		outside: "outside" in o ? o.outside : false,
 		search: o.search,
+		// Off unless a test turns it on, so a label never takes a scripted answer meant for a task.
+		labels: o.labels ?? false,
 		guide: { ...o.guide, policy: { retry: { enabled: true, maxRetries: 2, baseDelayMs: 1 }, ...o.guide?.policy } },
 	});
 	return { ...made, workspace, session };

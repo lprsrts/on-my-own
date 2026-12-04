@@ -103,22 +103,27 @@ export class ChoiceSelector extends Container {
 }
 
 /**
- * The passages of a judgement, each kept (✓) or rejected (✗): space toggles the one selected, enter confirms them all,
- * esc does what `cancel` names. Rows are fixed labels and source locations.
+ * The passages of a judgement, each agreed with (✓) or not (✗), the row saying in words which: space toggles the one
+ * selected, enter confirms them all, esc does what `cancel` names. The title may be replaced once a better one is written (setTitle). Above the rows go
+ * `before` (the person's note), below them `after` (what keeping does); rows are cut to the width, one line each.
  */
 export class VerdictSelector extends Container {
-	private rows: readonly string[];
+	private rows: readonly { agree: string; disagree: string }[];
 	private rejected: boolean[];
 	private theme: Theme;
 	private list = new Container();
+	private heading: Text;
 	private selected = 0;
 	private onConfirm: (rejected: boolean[]) => void;
 	private onCancel: () => void;
 
 	constructor(options: {
 		title: string;
-		rows: readonly string[];
+		/** Each row as it reads agreed with and not. */
+		rows: readonly { agree: string; disagree: string }[];
 		rejected?: readonly boolean[];
+		before?: readonly string[];
+		after?: readonly string[];
 		cancel: string;
 		theme: Theme;
 		onConfirm(rejected: boolean[]): void;
@@ -131,17 +136,34 @@ export class VerdictSelector extends Container {
 		this.theme = theme;
 		this.onConfirm = options.onConfirm;
 		this.onCancel = options.onCancel;
+		this.heading = new Text("", 1, 0);
+		this.setTitle(options.title);
 		this.addChild(new Border(theme.border));
 		this.addChild(new Spacer(1));
-		this.addChild(new Text(theme.accent(theme.bold(options.title)), 1, 0));
+		for (const line of options.before ?? []) this.addChild(new TruncatedText(theme.muted(line), 1, 0));
+		if (options.before?.length) this.addChild(new Spacer(1));
+		this.addChild(this.heading);
 		this.addChild(new Spacer(1));
 		this.addChild(this.list);
+		if (options.after?.length) this.addChild(new Spacer(1));
+		for (const line of options.after ?? []) this.addChild(new Text(theme.muted(line), 1, 0));
 		this.addChild(new Spacer(1));
-		const hints = [keyHint(theme, "↑↓", "navigate"), keyHint(theme, "space", "keep or reject"), keyHint(theme, "enter", "confirm"), keyHint(theme, "esc", options.cancel)];
+		const hints = [keyHint(theme, "↑↓", "choose"), keyHint(theme, "space", "agree or disagree"), keyHint(theme, "enter", "done"), keyHint(theme, "esc", options.cancel)];
 		this.addChild(new Text(hints.join("  "), 1, 0));
 		this.addChild(new Spacer(1));
 		this.addChild(new Border(theme.border));
 		this.update();
+	}
+
+	/** New words for every row, in order; what each row has chosen stays. */
+	setRows(rows: readonly { agree: string; disagree: string }[]): void {
+		if (rows.length !== this.rows.length) return;
+		this.rows = rows;
+		this.update();
+	}
+
+	setTitle(title: string): void {
+		this.heading.setText(this.theme.accent(this.theme.bold(title)));
 	}
 
 	private update(): void {
@@ -150,9 +172,8 @@ export class VerdictSelector extends Container {
 		const start = windowStart(this.selected, rows.length, 10);
 		const end = Math.min(start + 10, rows.length);
 		for (let i = start; i < end; i++) {
-			const mark = this.rejected[i] ? theme.muted("✗") : theme.accent("✓");
-			const row = `${mark} ${rows[i] ?? ""}`;
-			this.list.addChild(new Text(i === this.selected ? `${theme.accent("→")} ${row}` : `  ${row}`, 1, 0));
+			const row = this.rejected[i] ? theme.muted(`✗ ${rows[i]?.disagree ?? ""}`) : `${theme.accent("✓")} ${rows[i]?.agree ?? ""}`;
+			this.list.addChild(new TruncatedText(i === this.selected ? `${theme.accent("→")} ${row}` : `  ${row}`, 1, 0));
 		}
 		if (start > 0 || end < rows.length) this.list.addChild(new Text(theme.muted(`  (${this.selected + 1}/${rows.length})`), 1, 0));
 	}

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fauxProvider, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 
 // An empty settings folder for this test, so the real one is neither read nor changed.
@@ -35,7 +35,7 @@ test("a query shows paths, reading one opens the next, a note is judged, the mod
 		calls(["judge_claim", { supports: [], contradicts: [series], missing: [] }]),
 		calls(["judge_claim", { supports: [], contradicts: [], missing: [] }]),
 	]);
-	const session = createSession({ workspace, runtime, configDir: process.env.OMO_DIR!, overrides: { model: "faux/m" }, outside: false });
+	const session = createSession({ workspace, runtime, configDir: process.env.OMO_DIR!, overrides: { model: "faux/m" }, outside: false, labels: false });
 
 	const terminal = new FakeTerminal();
 	let quit = false;
@@ -97,10 +97,16 @@ test("a query shows paths, reading one opens the next, a note is judged, the mod
 	await new Promise((r) => setTimeout(r, 50));
 	shown = screen();
 	// Each tool call is one line: the tool and the sources it looks at.
-	assert.match(shown, /✓ offer_paths 3 passages/);
+	assert.match(shown, /✓ chose paths: 3 passages/);
 	// The judgement is put to the person as the passages it points at, under what it says of the note.
-	assert.match(shown, new RegExp(String.raw`contradicts[\s\S]*${S}`));
-	assert.match(shown, new RegExp(String.raw`Accept this judgement\?[\s\S]*→ ✓ contradicts · ${S}[\s\S]*space keep or reject[\s\S]*esc reject all`));
+	assert.match(shown, new RegExp(String.raw`says otherwise than your note[\s\S]*${S}`));
+	// The note again, a row per passage with its first words, what keeping does, and the keys in plain words.
+	assert.match(
+		shown,
+		new RegExp(
+			String.raw`Your note: Series resistors share the voltage equally\.[\s\S]*Do these passages match your note\?[\s\S]*→ ✓ says otherwise · ${S} · “In a series circuit[\s\S]*Agreeing it contradicts your note: it comes back for you to reread\.[\s\S]*Disagreeing changes nothing\.[\s\S]*space agree or disagree[\s\S]*enter done[\s\S]*esc disagree with all`,
+		),
+	);
 	// While the judgement waits, esc answers it, so the line under it offers only ctrl+c to stop.
 	assert.match(shown, /ctrl\+c stop$/);
 	await press("\r");
@@ -229,7 +235,7 @@ test("in note mode a dropped file is transcribed into the prompt in its place, a
 		calls(["give_transcript", { transcripts: ["the loop law"] }]),
 		calls(["judge_claim", { supports: [], contradicts: [], missing: [] }]),
 	]);
-	const session = createSession({ workspace, runtime, configDir: process.env.OMO_DIR!, overrides: { model: "faux/m" }, outside: false });
+	const session = createSession({ workspace, runtime, configDir: process.env.OMO_DIR!, overrides: { model: "faux/m" }, outside: false, labels: false });
 	const memo = join(mkdtempSync(join(tmpdir(), "omo-tui-drop-")), "New Recording.m4a");
 	writeFileSync(memo, "a voice memo");
 	const dropped = `\x1b[200~${memo.replaceAll(" ", "\\ ")}\x1b[201~`;
@@ -344,7 +350,7 @@ test("tab on the path list writes a note on that passage, and /judgements change
 	type("Around a loop the voltages add to zero.");
 	terminal.type("\r");
 	await new Promise((r) => setTimeout(r, 50));
-	assert.match(screen(), new RegExp(String.raw`Accept this judgement\?[\s\S]*→ ✓ agrees · ${V}`));
+	assert.match(screen(), new RegExp(String.raw`Do these passages match your note\?[\s\S]*→ ✓ says the same · ${V}`));
 	terminal.type("\r");
 	await settle();
 	const passage = (workspace.catalog.snap({ file: voltageLaw.file, startLine: voltageLaw.start_line, endLine: voltageLaw.end_line }) as { ref: Ref }).ref;
@@ -358,7 +364,7 @@ test("tab on the path list writes a note on that passage, and /judgements change
 	assert.match(screen(), /Judged notes[\s\S]*accepted · Around a loop the voltages add to zero\./);
 	terminal.type("\r");
 	await settle();
-	assert.match(screen(), new RegExp(String.raw`Change your answer\?[\s\S]*→ ✓ agrees · ${V}[\s\S]*esc keep`));
+	assert.match(screen(), new RegExp(String.raw`Change your answer\?[\s\S]*→ ✓ says the same · ${V}[\s\S]*esc keep`));
 	terminal.type(" ");
 	terminal.type("\r");
 	await settle();
@@ -512,6 +518,40 @@ test("empty enter does nothing; a folder opened again shows its history and its 
 	await again.dispose();
 });
 
+test("the question about a note shows fixed words first, then the title and row words the notes model writes", async () => {
+	const { session, faux } = await fauxSession({ configDir: mkdtempSync(join(tmpdir(), "omo-tui-labels-")), labels: true });
+	session.recordQuery("why do series resistors add?");
+	faux.setResponses([
+		calls(["judge_claim", { supports: [voltageLaw], contradicts: [series], missing: [] }]),
+		fauxAssistantMessage(
+			JSON.stringify({
+				title: "Do these say how the voltage splits?",
+				rows: [
+					{ agree: "says the voltages add up", disagree: "doesn't say the voltages add up" },
+					{ agree: "says it's not shared equally", disagree: "doesn't contradict your note" },
+				],
+			}),
+		),
+	]);
+	const terminal = new FakeTerminal();
+	const { tui } = startTui({ session, onQuit: () => {}, terminal });
+	const screen = () => stripTerminalSequences(tui.render(110).join("\n"));
+	const wait = () => new Promise((r) => setTimeout(r, 50));
+	for (const ch of "/note Series resistors share the voltage equally.") terminal.type(ch);
+	terminal.type("\r");
+	await wait();
+	assert.match(screen(), new RegExp(String.raw`Do these say how the voltage splits\?[\s\S]*→ ✓ says the voltages add up · ${V} · “[\s\S]*✓ says it's not shared equally · ${S} · “`));
+	assert.doesNotMatch(screen(), /Do these passages match your note/);
+	terminal.type("\x1b[B");
+	terminal.type(" ");
+	await wait();
+	assert.match(screen(), new RegExp(String.raw`→ ✗ doesn't contradict your note · ${S}`));
+	terminal.type("\r");
+	await wait();
+	await session.dispose();
+	tui.stop();
+});
+
 test("tool lines name sources only; a judgement is rejected by choice or esc, and a stop takes the question away", async () => {
 	const { session, faux, workspace } = await fauxSession({ configDir: mkdtempSync(join(tmpdir(), "omo-tui-approve-")) });
 	const judge = calls(["judge_claim", { supports: [voltageLaw], contradicts: [], missing: [] }]);
@@ -541,7 +581,7 @@ test("tool lines name sources only; a judgement is rejected by choice or esc, an
 	await idle();
 	const shown = screen();
 	// One line per tool, the places it read grouped by source.
-	assert.match(shown, /✓ grep ×2 *\n *✓ search_map *\n *✓ read kirchhoff\.md:9, 32 *\n/);
+	assert.match(shown, /✓ searched ×2 *\n *✓ checked your record *\n *✓ read kirchhoff\.md:9, 32 *\n/);
 	assert.doesNotMatch(shown, /SECRET/);
 
 	// What each answer rejected, by passage count: the judgements here point at one passage each.
@@ -549,8 +589,9 @@ test("tool lines name sources only; a judgement is rejected by choice or esc, an
 	terminal.type("\x1b");
 	type("/note one");
 	await wait();
-	terminal.type(" "); // Reject the one passage
+	terminal.type(" "); // Disagree with the one passage, and the row says so
 	await wait();
+	assert.match(screen(), /→ ✗ doesn't say the same · kirchhoff\.md:32 · “/);
 	terminal.type("\r");
 	await wait();
 	await idle();
@@ -565,11 +606,11 @@ test("tool lines name sources only; a judgement is rejected by choice or esc, an
 
 	type("/note three");
 	await wait();
-	assert.match(screen(), /Accept this judgement/);
+	assert.match(screen(), /Do these passages match your note/);
 	terminal.type("\x03"); // ctrl+c stops the task while it waits
 	await wait();
 	await idle();
-	assert.doesNotMatch(screen(), /Accept this judgement/);
+	assert.doesNotMatch(screen(), /Do these passages match your note/);
 	assert.match(screen(), /stopped/);
 	assert.deepEqual(rejected(), [1, 1]);
 	// The prompt is back and takes input.

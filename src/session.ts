@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { type AuthInteraction, type AuthType, cleanupSessionResources, uuidv7 } from "@earendil-works/pi-ai";
 import { type Choice, choose, type Overrides, type Scope, saveModel, saveThinking } from "./choices.ts";
+import { type LabelRequest, type Labels, writeLabels } from "./labels.ts";
 import { deviceId, limitsOf, readConfig } from "./config.ts";
 import { Understanding } from "./graph.ts";
 import { createGuide, type GuideEvent, type GuideSetup, type Approve, type Judged, type Outcome, type Proposal, TASKS, type Task, type TaskRun } from "./guide.ts";
@@ -60,6 +61,8 @@ export interface SessionOptions {
 	outside?: boolean;
 	search?: Outside["search"];
 	guide?: Pick<GuideSetup, "policy">;
+	/** Labels written by a model; off, every question keeps its fixed label. On by default. */
+	labels?: boolean;
 }
 
 export type SessionEvent =
@@ -160,12 +163,19 @@ export interface Session {
 	setThinking(scope: Scope, level: ThinkingLevel): void;
 	signIn(providerId: string, type: AuthType, interaction: AuthInteraction): Promise<void>;
 	signOut(providerId: string): Promise<void>;
+	/**
+	 * The labels of a question put to the person, written by the notes model: its title and its rows' words. Empty
+	 * when there is no model, labels are off, or none come in time. The same request gives the labels it gave before.
+	 */
+	labels(request: LabelRequest): Promise<Labels>;
 	/** Totals for this process. */
 	usage(): Usage;
 	dispose(): Promise<void>;
 }
 
 const NO_MODEL = "no model: /login";
+/** How long labels may take before their question keeps its fixed words. */
+const LABEL_WAIT_MS = 8000;
 const notSignedIn = ({ provider, id }: ChatModel) => `${provider}/${id}: not signed in to ${provider} (/login)`;
 const OVERFLOW = "context full: try a model with a larger context window";
 const EMPTY: Proposal = { paths: [], needs: [], restates: [] };
@@ -245,6 +255,33 @@ export function createSession(options: SessionOptions): Session {
 	};
 
 	const choice = (task: Task) => choose(task, runtime, configDir, overrides);
+
+	const written = new Map<string, Promise<Labels>>();
+	/** Labels run beside a task, not as one: a judgement waits on the person while its labels are written. */
+	const labels = (request: LabelRequest): Promise<Labels> => {
+		if (options.labels === false) return Promise.resolve({});
+		const key = JSON.stringify(request);
+		const known = written.get(key);
+		if (known) return known;
+		const writing = (async (): Promise<Labels> => {
+			const chosen = choice("judge");
+			if (!chosen || !runtime.status(chosen.model.provider)) return {};
+			try {
+				const { labels, usage } = await writeLabels(
+					(model, context, o) => runtime.models.completeSimple(model, context, o),
+					chosen.model,
+					request,
+					AbortSignal.timeout(LABEL_WAIT_MS),
+				);
+				total = { calls: total.calls + 1, input: total.input + usage.input, output: total.output + usage.output, cost: total.cost + usage.cost };
+				return labels;
+			} catch {
+				return {};
+			}
+		})();
+		written.set(key, writing);
+		return writing;
+	};
 
 	/** Keeps the original of one of the person's files in the store, named by its content, with what was read in it. */
 	const keep = (m: Media, text: string): Capture => {
@@ -338,6 +375,7 @@ export function createSession(options: SessionOptions): Session {
 	return {
 		workspace,
 		runtime,
+		labels,
 		subscribe(listener) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);

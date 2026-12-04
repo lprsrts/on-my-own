@@ -1,8 +1,9 @@
 // The terminal interface: pi-tui's editor with command completion, omo's theme, selectors and message boxes, and
 // omo's path list, passages and status line on top.
-// Every string shown is either a fixed label, the person's own words, or verbatim source text. The guide's tool calls
-// are shown by name and the sources they look at, never by what the model wrote in them; its judgement of a note is
-// shown as the passages it points at, for the person to keep or reject one by one.
+// Every string shown is a fixed label, the person's own words, verbatim source text, or the title of a question put to
+// the person, which a model may write in the person's own terms (labels.ts) and which only asks. The guide's tool calls
+// are shown by what they did, in fixed words, and the sources they look at, never by what the model wrote in them; its
+// judgement of a note is shown as the passages it points at, for the person to keep or reject one by one.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -55,6 +56,7 @@ import { formulaImage, inlineFormulas, type Piece, splitFormulas, subSup } from 
 import type { ChatModel, ThinkingLevel } from "./models.ts";
 import type { Visit } from "./ledger.ts";
 import type { JudgementItem, PathItem, Session } from "./session.ts";
+import type { LabelRequest, Labels } from "./labels.ts";
 import type { Survey } from "./room.ts";
 import { deleteAside, deleteStore, formatBytes, setAside, storeBytes, viewStore } from "./store.ts";
 import { createTheme, keyHint, type Paint, themeMode } from "./theme.ts";
@@ -469,13 +471,35 @@ export function startTui(options: TuiOptions): Tui {
 	// The guide's tool calls under the query or note, one line per tool in a task: the sources it looked at, grouped,
 	// and how often it ran; marked when all its calls are done, or when one failed. Transcribing shows none: it reads
 	// only the files given.
+	// Each tool by what it did, in fixed words; a tool not named here shows its own name.
+	const TOOL_WORDS: Record<string, string> = {
+		ls: "listed",
+		find: "looked for files in",
+		grep: "searched",
+		read: "read",
+		search_map: "checked your record",
+		search_outside: "searched the web",
+		add_outside: "added",
+		assume_reader: "weighed what you know",
+		offer_paths: "chose paths:",
+		judge_claim: "matched your note:",
+	};
+	// A task's last tool may be called again when a call is refused; only how its last call went is shown.
+	const finishing = new Set(["offer_paths", "judge_claim", "give_transcript"]);
 	type ToolLine = { line: Text; name: string; wheres: string[]; calls: number; running: Set<string>; failed: boolean };
 	let toolLines = new Map<string, ToolLine>();
 	const callTool = new Map<string, ToolLine>();
 	const drawTool = (t: ToolLine) => {
-		const where = t.name === "read" ? groupPlaces(t.wheres.map((w) => placeOfRead(room, w))).join("; ") : [...new Set(t.wheres.filter((w) => w !== "."))].join(", ");
+		const last = finishing.has(t.name);
+		const where =
+			t.name === "read"
+				? groupPlaces(t.wheres.map((w) => placeOfRead(room, w))).join("; ")
+				: last
+					? (t.wheres.at(-1) ?? "")
+					: [...new Set(t.wheres.filter((w) => w !== "."))].join(", ");
 		const mark = t.running.size ? "·" : t.failed ? "✗" : "✓";
-		t.line.setText(dim([`${mark} ${t.name}`, where, t.calls > 1 && t.name !== "read" ? `×${t.calls}` : ""].filter(Boolean).join(" ")));
+		const times = t.calls > 1 && t.name !== "read" && !last ? `×${t.calls}` : "";
+		t.line.setText(dim([`${mark} ${TOOL_WORDS[t.name] ?? t.name}`, where, times].filter(Boolean).join(" ")));
 	};
 	session.subscribe((event) => {
 		if (event.type === "task_start") {
@@ -502,7 +526,7 @@ export function startTui(options: TuiOptions): Tui {
 			const tool = callTool.get(event.id);
 			if (!tool) return;
 			tool.running.delete(event.id);
-			tool.failed ||= event.error;
+			tool.failed = finishing.has(tool.name) ? event.error : tool.failed || event.error;
 			callTool.delete(event.id);
 			drawTool(tool);
 		} else return;
@@ -542,39 +566,59 @@ export function startTui(options: TuiOptions): Tui {
 	let approving = false;
 	/** How the person's verdict reads in the history. */
 	const verdictLine = (kept: number, of: number) => (kept === of ? "accepted" : kept === 0 ? "rejected" : `accepted ${kept} of ${of}`);
+	/** What a judgement says of a note, in fixed words: its heading in the history, its rows, and what keeping does. */
+	// The rows' words here are shown until the notes model writes them in the note's own terms (labels.ts).
+	const KINDS = [
+		{ of: "supports", heading: "says the same as your note", agree: "says the same", disagree: "doesn't say the same", kept: "Agreeing it matches your note: it counts as understood." },
+		{ of: "opposes", heading: "says otherwise than your note", agree: "says otherwise", disagree: "doesn't say otherwise", kept: "Agreeing it contradicts your note: it comes back for you to reread." },
+		{ of: "missing", heading: "your note leaves out", agree: "you left this out", disagree: "not needed here", kept: "Agreeing your note leaves it out: it is offered to you next." },
+	] as const;
 	/**
 	 * A judgement's passages put in the history, verbatim, under what it says of the note. Returns one row per passage
-	 * for the person to keep or reject: a fixed word and the passage's place.
+	 * for the person to agree with or not (fixed words for each, the passage's place and its first words), what agreeing
+	 * does for each kind, and the passages' text by heading, for a label.
 	 */
-	const showJudgement = (j: Judgement): { ref: Ref; row: string }[] => {
-		const groups: [string, string, Ref[]][] = [
-			["agrees with", "agrees", j.supports],
-			["contradicts", "contradicts", j.opposes],
-			["leaves out", "leaves out", j.missing],
-		];
-		const rows: { ref: Ref; row: string }[] = [];
-		for (const [title, short, refs] of groups) {
-			const items = refs.flatMap((ref) => {
+	const showJudgement = (j: Judgement) => {
+		const rows: { ref: Ref; row: { agree: string; disagree: string }; rest: string }[] = [];
+		const after: string[] = [];
+		const groups: LabelRequest["groups"] = [];
+		for (const kind of KINDS) {
+			const items = j[kind.of].flatMap((ref) => {
 				const passage = catalog.passage(ref);
 				return passage ? [{ ref, passage, first: false }] : [];
 			});
 			if (!items.length) continue;
 			log.addChild(new Spacer(1));
-			log.addChild(new Text(markdown.heading(title), 1, 0));
+			log.addChild(new Text(markdown.heading(kind.heading), 1, 0));
 			for (const item of items) {
 				for (const part of passageView(item)) log.addChild(part);
-				rows.push({ ref: item.ref, row: `${short} · ${label(room, item.passage)}` });
+				// The first words as read: without the marks Markdown puts round emphasis, code and headings.
+				const first = firstLine(item.passage).replace(/\*\*|__|`|^#+\s*/g, "");
+				const rest = ` · ${label(room, item.passage)} · “${first}”`;
+				rows.push({ ref: item.ref, row: { agree: kind.agree + rest, disagree: kind.disagree + rest }, rest });
 			}
+			after.push(kind.kept);
+			groups.push({ heading: kind.heading, texts: items.map((i) => i.passage.text) });
 		}
-		return rows;
+		after.push("Disagreeing changes nothing.");
+		return { rows, after, groups };
 	};
+	/** Puts the labels written for a question in place of its fixed words, those that came. */
+	const relabel = (question: VerdictSelector, labels: Labels, rows: { rest: string }[]) => {
+		if (labels.title) question.setTitle(labels.title);
+		if (labels.rows) question.setRows(labels.rows.map((w, i) => ({ agree: w.agree + rows[i].rest, disagree: w.disagree + rows[i].rest })));
+		tui.requestRender();
+	};
+	/** The note being judged, shown again above the question about it. */
+	let judging = "";
 	/**
 	 * The guide's judgement of a note, put to the person where the prompt is: every passage kept unless they reject it,
-	 * esc rejecting them all. Stopping the task takes the question away.
+	 * esc rejecting them all. The question has a fixed title until a label in the note's own terms is written. Stopping
+	 * the task takes the question away.
 	 */
 	const approve: Approve = (judgement, signal) =>
 		new Promise<Ref[]>((resolve) => {
-			const rows = showJudgement(judgement);
+			const { rows, after, groups } = showJudgement(judgement);
 			const answer = (rejected: boolean[]) => {
 				if (!approving) return;
 				approving = false;
@@ -591,16 +635,20 @@ export function startTui(options: TuiOptions): Tui {
 			showSettings();
 			signal.addEventListener("abort", stopped, { once: true });
 			loader?.setMessage("waiting for you");
-			show(
-				new VerdictSelector({
-					title: "Accept this judgement?",
-					rows: rows.map((r) => r.row),
-					cancel: "reject all",
-					theme,
-					onConfirm: answer,
-					onCancel: () => answer(all()),
-				}),
-			);
+			const question = new VerdictSelector({
+				title: "Do these passages match your note?",
+				rows: rows.map((r) => r.row),
+				before: [`Your note: ${judging.replace(/\s+/g, " ")}`],
+				after,
+				cancel: "disagree with all",
+				theme,
+				onConfirm: answer,
+				onCancel: () => answer(all()),
+			});
+			show(question);
+			void session.labels({ note: judging, groups }).then((labels) => {
+				if (approving) relabel(question, labels, rows);
+			});
 		});
 
 	/** The passage a note being written is about: one the person says they know, or the one they just read. */
@@ -614,6 +662,7 @@ export function startTui(options: TuiOptions): Tui {
 			checking = undefined;
 			const on = about;
 			about = undefined;
+			judging = text;
 			const { run: task, paths } = await session.note(text, { approve, from, about: on?.ref });
 			if (!answered(task)) return;
 			const judged = task?.outcome.kind === "done" ? task.outcome.value : undefined;
@@ -692,13 +741,13 @@ export function startTui(options: TuiOptions): Tui {
 	function reviseJudgement(j: JudgementItem): void {
 		entry();
 		log.addChild(new UserMessage(`✎ ${j.note}`, theme));
-		const rows = showJudgement(j);
+		const { rows, after, groups } = showJudgement(j);
 		const was = new Set((j.rejects ?? []).map(refKey));
-		show(
-			new VerdictSelector({
+		const question = new VerdictSelector({
 				title: "Change your answer?",
 				rows: rows.map((r) => r.row),
 				rejected: rows.map((r) => was.has(refKey(r.ref))),
+				after,
 				cancel: "keep",
 				theme,
 				onConfirm: (rejected) => {
@@ -709,8 +758,12 @@ export function startTui(options: TuiOptions): Tui {
 					showPaths(paths);
 				},
 				onCancel: restore,
-			}),
-		);
+			});
+		show(question);
+		void session.labels({ note: j.note, groups }).then((labels) => {
+			// The rows' words only: the title stays a question about changing the answer.
+			if (labels.rows) relabel(question, { rows: labels.rows }, rows);
+		});
 	}
 
 	/**
