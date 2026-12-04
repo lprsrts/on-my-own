@@ -1,5 +1,6 @@
 // A Session over pi-ai's faux provider: the real guide, tools and record, with model replies the test scripts.
 // Nothing leaves the machine and no real sign-in is read.
+import * as mupdf from "mupdf";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -126,3 +127,15 @@ export const MAPPING = { reader: { knows: [], lacks: [] }, previewed: true };
 /** One model reply calling the given tools in order. */
 export const calls = (...tools: [name: string, args: JsonObject][]) =>
 	fauxAssistantMessage(tools.map(([name, args]) => fauxToolCall(name, args)), { stopReason: "toolUse" });
+
+/** A folder holding one PDF whose page has a few lines of text. */
+export function pdfFolder(): string {
+	const doc = new mupdf.PDFDocument();
+	const font = doc.addSimpleFont(new mupdf.Font("Times-Roman"));
+	const lines = ["Ohm's law states that the current through a conductor", "is proportional to the voltage across it.", "V = I R"];
+	const text = lines.map((line, i) => `BT /F1 14 Tf 72 ${720 - i * 20} Td (${line.replace(/'/g, "\\'")}) Tj ET`).join("\n");
+	doc.insertPage(-1, doc.addPage([0, 0, 612, 792], 0, doc.addObject({ Font: { F1: font } }), text));
+	const root = temp("pdf");
+	writeFileSync(join(root, "ohm.pdf"), doc.saveToBuffer("").asUint8Array());
+	return root;
+}

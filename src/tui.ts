@@ -7,7 +7,8 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, sep } from "node:path";
+import { basename, join, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	type Component,
 	Container,
@@ -35,6 +36,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { createAuth } from "./auth.ts";
+import { exportFolder } from "./export.ts";
 import { droppedFiles, escapePath, type FileSpan, fileSpans, replaceFiles } from "./media.ts";
 import { Border, ChoiceSelector, ModelSelector, openInBrowser, ThinkingSelector, UserMessage, VerdictSelector } from "./components.ts";
 import { dataDir, readConfig, updateConfig } from "./config.ts";
@@ -64,7 +66,8 @@ import type { LabelRequest, Labels } from "./labels.ts";
 import type { Survey } from "./room.ts";
 import { deleteAside, deleteFolder, deleteStore, deleteUnused, type FolderInfo, formatBytes, listFolders, type Moved, setAside, storeBytes, viewStore } from "./store.ts";
 import { createTheme, keyHint, type Paint, themeMode } from "./theme.ts";
-import { firstLine, groupPlaces, inlineMarkdown, isMarkdown, label, mark, origin, type Place, placeOf, placeOfRead, PLAIN, pageDrawn, pageImage, recordLine, textFragmentLink, viewableImage } from "./view.ts";
+export { queryTree } from "./view.ts";
+import { firstLine, groupPlaces, inlineMarkdown, isMarkdown, label, mark, origin, type Place, placeOf, placeOfRead, PLAIN, pageDrawn, pageImage, queryTree, recordLine, textFragmentLink, viewableImage } from "./view.ts";
 
 /** What plain text typed at the prompt is taken as. Shift+tab cycles through these. */
 const INPUTS = ["query", "note", "source"] as const;
@@ -220,40 +223,6 @@ const day = (at: string) => new Date(at).toLocaleDateString("sv");
 
 /** How many of the folder's latest queries are shown when it opens; the rest are under /history. */
 const RECENT_QUERIES = 10;
-
-/**
- * The folder's queries as a tree, flattened for a list: each query, then the detours typed on the way to it, deeper by
- * one. Latest activity first at every level, a query's detours counting as its activity.
- */
-export function queryTree(visits: Visit[]): { visit: Visit; depth: number }[] {
-	const ids = new Set(visits.map((v) => v.query.id));
-	const children = new Map<string | undefined, Visit[]>();
-	for (const v of visits) {
-		const parent = v.query.parent && ids.has(v.query.parent) ? v.query.parent : undefined;
-		children.set(parent, [...(children.get(parent) ?? []), v]);
-	}
-	// History is in order of last activity, so a later place is later activity, even within one millisecond.
-	const order = new Map(visits.map((v, i) => [v.query.id, i]));
-	const latest = new Map<string, number>();
-	const last = (v: Visit): number => {
-		const known = latest.get(v.query.id);
-		if (known !== undefined) return known;
-		const own = order.get(v.query.id)!;
-		latest.set(v.query.id, own);
-		const at = Math.max(own, ...(children.get(v.query.id) ?? []).map(last));
-		latest.set(v.query.id, at);
-		return at;
-	};
-	const out: { visit: Visit; depth: number }[] = [];
-	const walk = (parent: string | undefined, depth: number) => {
-		for (const v of [...(children.get(parent) ?? [])].sort((a, b) => last(b) - last(a))) {
-			out.push({ visit: v, depth });
-			walk(v.query.id, depth + 1);
-		}
-	};
-	walk(undefined, 0);
-	return out;
-}
 
 /** One line of text worked out for the width it is drawn at. */
 const oneLine = (line: (width: number) => string): Component => ({
@@ -1243,6 +1212,27 @@ export function startTui(options: TuiOptions): Tui {
 		then();
 	}
 
+	/**
+	 * /export: the folder's record as Markdown files in a directory named for the folder, under the place given, or
+	 * the one used last, or ~/omo-export. The place is remembered.
+	 */
+	function exportRecord(place: string): void {
+		// A folder dropped on the prompt comes quoted or with its spaces escaped.
+		const typed = place.replace(/^(['"])(.*)\1$/, "$2").replace(/\\ /g, " ");
+		const expandHome = (p: string) => (p === "~" || p.startsWith("~/") ? homedir() + p.slice(1) : p);
+		const to = resolve(expandHome(typed || readConfig().exportTo || join(homedir(), "omo-export")));
+		try {
+			const done = exportFolder(session.workspace, to);
+			updateConfig((config) => {
+				config.exportTo = to;
+			});
+			const n = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+			say(`exported to ${hyperlink(tilde(done.dir), pathToFileURL(done.dir).href)} · ${[n(done.queries, "query", "queries"), n(done.notes, "note"), n(done.passages, "passage"), n(done.images, "page image")].join(", ")}`);
+		} catch (error) {
+			say(`could not export: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
 	/** /data: what omo keeps and where, then what can be done with it. Deleting asks again. */
 	function dataCommand(): void {
 		const dir = session.workspace.data;
@@ -1275,6 +1265,10 @@ export function startTui(options: TuiOptions): Tui {
 		const action = (label: string, then: () => void): [string, () => void][] => [[label, then]];
 		const actions: [string, () => void][] = [
 			...action("Folders: see and delete what is kept of each", () => foldersDialog()),
+			...action(`Export this folder's record as Markdown, for Obsidian or any Markdown viewer (/export [folder])`, () => {
+				restore();
+				exportRecord("");
+			}),
 			// An empty record has nothing to set aside.
 			...(ledger.events.length > 1
 				? action("Start a new record (this one is set aside)", () => {
@@ -1407,6 +1401,8 @@ export function startTui(options: TuiOptions): Tui {
 			if (!options.onSwitch) return say(`${want} from the next start`);
 			const onSwitch = options.onSwitch;
 			quit(() => onSwitch(want));
+		} else if (command === "/export" && !running) {
+			exportRecord(argument);
 		} else if (command === "/check" && !running) {
 			const left = session.unchecked();
 			if (!left) return say("every note is checked");

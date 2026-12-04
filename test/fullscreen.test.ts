@@ -1,15 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { getCapabilities, setCapabilities, stripTerminalSequences, type TuiAltScreen } from "@earendil-works/pi-tui";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
-import * as mupdf from "mupdf";
 import { readConfig } from "../src/config.ts";
 import { openWorkspace } from "../src/session.ts";
 import { screenOf, startTui } from "../src/tui.ts";
 import type { Ref } from "../src/units.ts";
 import { FakeTerminal } from "./fake-terminal.ts";
-import { fauxSession, passage, temp } from "./faux.ts";
+import { fauxSession, passage, pdfFolder, temp } from "./faux.ts";
 
 const voltageLaw = passage("kirchhoff.md", "Kirchhoff's second law");
 const ohm = passage("ohm.md", "**Ohm's law** states that");
@@ -91,18 +88,6 @@ test("/inline and /fullscreen switch screens on the same session and are remembe
 	assert.doesNotMatch(stripTerminalSequences(terminal.output.slice(exit)), /Current is proportional/);
 	await session.dispose();
 });
-
-/** A folder holding one PDF whose page has a few lines of text. */
-function pdfFolder(): string {
-	const doc = new mupdf.PDFDocument();
-	const font = doc.addSimpleFont(new mupdf.Font("Times-Roman"));
-	const lines = ["Ohm's law states that the current through a conductor", "is proportional to the voltage across it.", "V = I R"];
-	const text = lines.map((line, i) => `BT /F1 14 Tf 72 ${720 - i * 20} Td (${line.replace(/'/g, "\\'")}) Tj ET`).join("\n");
-	doc.insertPage(-1, doc.addPage([0, 0, 612, 792], 0, doc.addObject({ Font: { F1: font } }), text));
-	const root = temp("pdf");
-	writeFileSync(join(root, "ohm.pdf"), doc.saveToBuffer("").asUint8Array());
-	return root;
-}
 
 test("a resized screen sends its page images again: Ghostty forgets them when pi-tui clears the screen to redraw it", async () => {
 	const before = getCapabilities();

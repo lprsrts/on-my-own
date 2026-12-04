@@ -402,8 +402,9 @@ test("/data shows what omo keeps; a new record sets this one aside and opens aga
 	await first.command("/data");
 	assert.match(first.screen(), /data: \S+ · \d+ (B|KB|MB)/);
 	assert.match(first.screen(), /record: \d+ entries since \d{4}-\d\d-\d\d/);
-	assert.match(first.screen(), /Data[\s\S]*→ Folders: see and delete what is kept of each[\s\S]*Start a new record \(this one is set aside\)[\s\S]*Delete copies nothing uses[\s\S]*Delete all data[\s\S]*esc back/);
+	assert.match(first.screen(), /Data[\s\S]*→ Folders: see and delete what is kept of each[\s\S]*Export this folder's record as Markdown[\s\S]*Start a new record \(this one is set aside\)[\s\S]*Delete copies nothing uses[\s\S]*Delete all data[\s\S]*esc back/);
 	assert.doesNotMatch(first.screen(), /Delete set-aside records/);
+	await first.press("\x1b[B");
 	await first.press("\x1b[B");
 	await first.press("\r");
 	assert.equal(reopened, 1);
@@ -415,11 +416,13 @@ test("/data shows what omo keeps; a new record sets this one aside and opens aga
 	assert.match(second.screen(), /set aside: 1 record/);
 	await second.press("\x1b[B");
 	await second.press("\x1b[B");
+	await second.press("\x1b[B");
 	await second.press("\r");
 	assert.match(second.screen(), /Delete set-aside records\? This cannot be undone\.[\s\S]*→ Cancel/);
 	await second.press("\r"); // Cancel
 	assert.equal(viewStore(dir).aside.length, 1);
 	await second.command("/data");
+	await second.press("\x1b[B");
 	await second.press("\x1b[B");
 	await second.press("\x1b[B");
 	await second.press("\r");

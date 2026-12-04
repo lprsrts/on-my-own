@@ -40,6 +40,8 @@ export interface Config {
 	theme?: string;
 	/** "fullscreen" (default): omo scrolls the whole record itself. "inline": in the terminal's scrollback. */
 	screen?: string;
+	/** Where /export last wrote: the folder each exported folder gets a directory in. */
+	exportTo?: string;
 	/** This installation's id, given to sign-ins that ask for one. */
 	deviceId?: string;
 	/** Whether the guide may search for sources outside the folder when omo starts. */

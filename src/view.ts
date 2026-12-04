@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Understanding } from "./graph.ts";
-import type { Ledger } from "./ledger.ts";
+import type { Ledger, Visit } from "./ledger.ts";
 import { PhotonImage, resize, SamplingFilter } from "@silvia-odwyer/photon-node";
 import { mediaType } from "./media.ts";
 import { renderLines } from "./pdf.ts";
@@ -168,4 +168,38 @@ export function recordLine(ledger: Ledger, understanding: Understanding): string
 		`${n(c.passages, "passage")}: ${c.understood} understood, ${c.walked} read, ${c.faded} faded, ${c.contradicted} contradicted`,
 		`${n(c.claims, "note")}, ${c.judged} accepted`,
 	].join(" · ");
+}
+
+/**
+ * The folder's queries as a tree, flattened for a list: each query, then the detours typed on the way to it, deeper by
+ * one. Latest activity first at every level, a query's detours counting as its activity.
+ */
+export function queryTree(visits: Visit[]): { visit: Visit; depth: number }[] {
+	const ids = new Set(visits.map((v) => v.query.id));
+	const children = new Map<string | undefined, Visit[]>();
+	for (const v of visits) {
+		const parent = v.query.parent && ids.has(v.query.parent) ? v.query.parent : undefined;
+		children.set(parent, [...(children.get(parent) ?? []), v]);
+	}
+	// History is in order of last activity, so a later place is later activity, even within one millisecond.
+	const order = new Map(visits.map((v, i) => [v.query.id, i]));
+	const latest = new Map<string, number>();
+	const last = (v: Visit): number => {
+		const known = latest.get(v.query.id);
+		if (known !== undefined) return known;
+		const own = order.get(v.query.id)!;
+		latest.set(v.query.id, own);
+		const at = Math.max(own, ...(children.get(v.query.id) ?? []).map(last));
+		latest.set(v.query.id, at);
+		return at;
+	};
+	const out: { visit: Visit; depth: number }[] = [];
+	const walk = (parent: string | undefined, depth: number) => {
+		for (const v of [...(children.get(parent) ?? [])].sort((a, b) => last(b) - last(a))) {
+			out.push({ visit: v, depth });
+			walk(v.query.id, depth + 1);
+		}
+	};
+	walk(undefined, 0);
+	return out;
 }
