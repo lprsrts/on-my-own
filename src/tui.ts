@@ -170,6 +170,25 @@ const middleCut = (text: string, max: number): string => {
 	return `${text.slice(0, head)}...${text.slice(text.length - (max - 3 - head))}`;
 };
 
+/**
+ * The way to a detour on one line: each query cut to a fair share of the width, a short one giving what it does not
+ * need to the others, so every step stays in view.
+ */
+export function trailLine(texts: string[], max: number): string {
+	const sep = " › ";
+	const lines = texts.map((t) => t.split("\n")[0] ?? "");
+	if (lines.join(sep).length <= max) return lines.join(sep);
+	const share = new Map<number, number>();
+	let budget = max - sep.length * (lines.length - 1);
+	const order = lines.map((l, i) => [l.length, i]).sort((a, b) => a[0] - b[0]);
+	for (const [n, [length, i]] of order.entries()) {
+		const fair = Math.floor(budget / (order.length - n));
+		share.set(i, Math.min(length, fair));
+		budget -= share.get(i)!;
+	}
+	return lines.map((l, i) => (l.length > share.get(i)! ? `${l.slice(0, Math.max(0, share.get(i)! - 3))}...` : l)).join(sep);
+}
+
 /** The first line of a text, at most 60 characters, for a row in a list. */
 const short = (text: string) => {
 	const line = text.split("\n")[0] ?? "";
@@ -181,6 +200,40 @@ const day = (at: string) => new Date(at).toLocaleDateString("sv");
 
 /** How many of the folder's latest queries are shown when it opens; the rest are under /history. */
 const RECENT_QUERIES = 10;
+
+/**
+ * The folder's queries as a tree, flattened for a list: each query, then the detours typed on the way to it, deeper by
+ * one. Latest activity first at every level, a query's detours counting as its activity.
+ */
+export function queryTree(visits: Visit[]): { visit: Visit; depth: number }[] {
+	const ids = new Set(visits.map((v) => v.query.id));
+	const children = new Map<string | undefined, Visit[]>();
+	for (const v of visits) {
+		const parent = v.query.parent && ids.has(v.query.parent) ? v.query.parent : undefined;
+		children.set(parent, [...(children.get(parent) ?? []), v]);
+	}
+	// History is in order of last activity, so a later place is later activity, even within one millisecond.
+	const order = new Map(visits.map((v, i) => [v.query.id, i]));
+	const latest = new Map<string, number>();
+	const last = (v: Visit): number => {
+		const known = latest.get(v.query.id);
+		if (known !== undefined) return known;
+		const own = order.get(v.query.id)!;
+		latest.set(v.query.id, own);
+		const at = Math.max(own, ...(children.get(v.query.id) ?? []).map(last));
+		latest.set(v.query.id, at);
+		return at;
+	};
+	const out: { visit: Visit; depth: number }[] = [];
+	const walk = (parent: string | undefined, depth: number) => {
+		for (const v of [...(children.get(parent) ?? [])].sort((a, b) => last(b) - last(a))) {
+			out.push({ visit: v, depth });
+			walk(v.query.id, depth + 1);
+		}
+	};
+	walk(undefined, 0);
+	return out;
+}
 
 /** One line of text worked out for the width it is drawn at. */
 const oneLine = (line: (width: number) => string): Component => ({
@@ -416,8 +469,11 @@ export function startTui(options: TuiOptions): Tui {
 			showSettings();
 			return;
 		}
+		// On a detour, a second mark: ↩ on a passage also on the way back.
+		const detour = passages.some((p) => p.back);
+		const marks = (p: PathItem) => `${mark(understanding, p)}${detour ? (p.back ? "↩" : " ") : ""}`;
 		const made = new SelectList(
-			passages.map((p, i) => ({ value: String(i), label: `${mark(understanding, p)} ${label(room, p.passage)}`, description: isMarkdown(p.passage.file) ? inlineMarkdown(firstLine(p.passage), PLAIN) : firstLine(p.passage) })),
+			passages.map((p, i) => ({ value: String(i), label: `${marks(p)} ${label(room, p.passage)}`, description: isMarkdown(p.passage.file) ? inlineMarkdown(firstLine(p.passage), PLAIN) : firstLine(p.passage) })),
 			Math.min(passages.length, 10),
 			theme.selectList,
 			// Wide enough for the origin of every path; the first line of the passage takes what is left.
@@ -428,8 +484,9 @@ export function startTui(options: TuiOptions): Tui {
 			lastRead = passage;
 			log.addChild(new Spacer(1));
 			for (const part of passageView(passage)) log.addChild(part);
-			// Reading a passage can open the ones that needed it.
-			showPaths(session.read(passage.ref));
+			// Reading a passage can open the ones that needed it, or finish a detour.
+			const before = ledger.currentQuery()?.id;
+			goOn(before, session.read(passage.ref));
 			tui.requestRender();
 		};
 		made.onCancel = () => {
@@ -440,12 +497,32 @@ export function startTui(options: TuiOptions): Tui {
 		};
 		list = made;
 		listHolder.addChild(new Spacer(1));
+		// On a detour, the way it is on: the query it began from, through each detour, to this one.
+		const trail = ledger.trail(ledger.currentQuery()?.id);
+		if (trail.length > 1) {
+			listHolder.addChild(oneLine((width) => dim(trailLine(trail.map((q) => q.text), width - 2))));
+		}
 		listHolder.addChild(new Border(dim));
 		listHolder.addChild(made);
 		statusHolder.clear();
 		onPrompt = false;
 		tui.setFocus(made);
 		showSettings();
+	}
+
+	/**
+	 * Shows what is offered after a step under the query before. When the step closed a detour, says where it went
+	 * back to first; left: how the detour ended.
+	 */
+	function goOn(before: string | undefined, paths: PathItem[], left = "done"): void {
+		const now = ledger.currentQuery();
+		const from = ledger.query(before);
+		if (from && now && now.id !== from.id) {
+			log.addChild(new Spacer(1));
+			log.addChild(new Text(dim(`back to: ${short(now.text)} · ${short(from.text)} ${left}`), 1, 0));
+			found = ledger.pathsOf(now.id).length;
+		}
+		showPaths(paths);
 	}
 
 	/** Runs one piece of work with the loader showing, one at a time. */
@@ -551,13 +628,22 @@ export function startTui(options: TuiOptions): Tui {
 			list = undefined;
 			lastRead = undefined;
 			about = undefined;
-			const { run: task, paths, added } = await session.search(query);
-			if (!answered(task)) return;
+			const searching = session.search(query);
+			// The query is recorded as the search starts, so whether it is a detour is known before the guide works.
+			const from = ledger.trail(ledger.currentQuery()?.id).at(-2);
+			if (from) log.addChild(new Text(dim(`a detour from: ${short(from.text)} · /back returns`), 1, 0));
+			const { run: task, paths, added, queryId } = await searching;
+			if (!answered(task)) {
+				// A detour that failed or was stopped goes back to its query's list.
+				if (paths.length) goOn(queryId, paths, "left unfinished");
+				return;
+			}
 			// Sources the guide brought in from outside for this query, each with the search service that returned it.
 			if (added.length) log.addChild(new Text(dim(`added ${added.map((a) => `${new URL(a.url).hostname} (${a.provider})`).join(" · ")}`), 1, 0));
 			found = task?.outcome.kind === "done" ? task.outcome.value.paths.length : 0;
-			if (found) log.addChild(new Text(dim(`${found} ${found === 1 ? "passage" : "passages"} found · ${paths.length} to read now`), 1, 0));
-			showPaths(paths);
+			const back = paths.some((p) => p.back) ? ` · ↩ also on the way back` : "";
+			if (found && ledger.currentQuery()?.id === queryId) log.addChild(new Text(dim(`${found} ${found === 1 ? "passage" : "passages"} found · ${paths.length} to read now${back}`), 1, 0));
+			goOn(queryId, paths, found ? "done" : "found nothing");
 		});
 
 	/** The transcription now in the prompt for the person to check; kept with the note they make of it. */
@@ -663,13 +749,14 @@ export function startTui(options: TuiOptions): Tui {
 			const on = about;
 			about = undefined;
 			judging = text;
+			const before = ledger.currentQuery()?.id;
 			const { run: task, paths } = await session.note(text, { approve, from, about: on?.ref });
 			if (!answered(task)) return;
 			const judged = task?.outcome.kind === "done" ? task.outcome.value : undefined;
 			if (judged && judged.supports.length + judged.opposes.length + judged.missing.length === 0) {
 				log.addChild(new Text(dim("nothing to check this note against"), 1, 0));
 			}
-			showPaths(paths);
+			goOn(before, paths);
 		});
 
 	/** /judgements: the judged notes of this folder, latest first; one picked shows its passages again to change what is kept. */
@@ -688,7 +775,7 @@ export function startTui(options: TuiOptions): Tui {
 	 */
 	function showVisit(v: Visit): void {
 		entry();
-		log.addChild(new Text(dim(`── ${day(v.at)} · ${v.query.text}`), 1, 0));
+		log.addChild(new Text(dim(`── ${day(v.at)} · ${ledger.trail(v.query.id).map((q) => q.text).join(" › ")}`), 1, 0));
 		let reads: Place[] = [];
 		const showReads = () => {
 			for (const group of groupPlaces(reads)) log.addChild(new Text(dim(`read ${group}`), 1, 0));
@@ -711,15 +798,20 @@ export function startTui(options: TuiOptions): Tui {
 		showReads();
 	}
 
-	/** /history: every query of this folder, latest first. Picking one shows it and takes it up again. */
+	/**
+	 * /history: every query of this folder as a tree, each detour under the query it was typed on the way to; latest
+	 * first at every level. Picking one shows it and takes it up again.
+	 */
 	function historyCommand(): void {
-		const visits = ledger.history().reverse();
+		const visits = queryTree(ledger.history());
 		if (!visits.length) return say("no queries yet");
 		const count = (v: Visit, kind: "read" | "note") => v.entries.filter((e) => e.kind === kind).length;
-		const choices = visits.map((v) => {
+		const choices = visits.map(({ visit: v, depth }) => {
 			const notes = count(v, "note");
-			return `${day(v.at)} · ${short(v.query.text)} · ${count(v, "read")} read, ${notes} ${notes === 1 ? "note" : "notes"}`;
-		});
+			const left = session.left(v.query.id);
+			const branch = depth ? `${"  ".repeat(depth - 1)}↳ ` : "";
+			return `${day(v.at)} · ${branch}${short(v.query.text)} · ${count(v, "read")} read, ${notes} ${notes === 1 ? "note" : "notes"}${left ? ` · ${left} to read` : ""}`;
+		}).map((line, i) => (visits[i].visit.query.id === ledger.currentQuery()?.id ? `${line} · now` : line));
 		show(
 			new ChoiceSelector({
 				title: "History",
@@ -727,7 +819,7 @@ export function startTui(options: TuiOptions): Tui {
 				theme,
 				cancel: "back",
 				onSelect: (_, index) => {
-					const v = visits[index];
+					const v = visits[index].visit;
 					restore();
 					showVisit(v);
 					found = ledger.pathsOf(v.query.id).length;
@@ -751,11 +843,12 @@ export function startTui(options: TuiOptions): Tui {
 				cancel: "keep",
 				theme,
 				onConfirm: (rejected) => {
+					const before = ledger.currentQuery()?.id;
 					const paths = session.revise(j.id, rows.filter((_, i) => rejected[i]).map((r) => r.ref));
 					restore();
 					log.addChild(new Spacer(1));
 					log.addChild(new Text(dim(`now ${verdictLine(rejected.filter((r) => !r).length, rows.length)}`), 1, 0));
-					showPaths(paths);
+					goOn(before, paths);
 				},
 				onCancel: restore,
 			});
@@ -1017,6 +1110,14 @@ export function startTui(options: TuiOptions): Tui {
 			dataCommand();
 		} else if (command === "/history" && !running) {
 			historyCommand();
+		} else if (command === "/back" && !running) {
+			const from = ledger.currentQuery();
+			if (!from?.parent) return say("not on a detour");
+			entry();
+			const paths = session.back();
+			log.addChild(new Text(dim(`back to: ${short(ledger.currentQuery()?.text ?? "")} · ${short(from.text)} left unfinished`), 1, 0));
+			found = ledger.pathsOf(ledger.currentQuery()?.id).length;
+			showPaths(paths);
 		} else if (command === "/judgements" && !running) {
 			judgementsCommand();
 		} else if (command === "/record") {

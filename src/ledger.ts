@@ -58,7 +58,9 @@ export type LedgerEvent =
 	| ({ kind: "unit"; at: string; id: string } & Anchor)
 	// What the person typed to search for, in the folder it was typed in (the folder's key in the store). The same text
 	// typed again in the same folder is the same query: the event is written again with its id, so it is current again.
-	| { kind: "query"; at: string; id: string; text: string; folder?: string }
+	// parent: the query this one is a detour of, typed while that one still had passages to read. A query keeps the
+	// parent it was first typed under.
+	| { kind: "query"; at: string; id: string; text: string; folder?: string; parent?: string }
 	// What the hidden guide proposed: passages bearing on the query, which passages each one needs first, and
 	// passages elsewhere that state the same idea. Links search_map had just shown the guide are marked seen.
 	| ({ kind: "mapped"; at: string; query?: string; paths: Ref[]; needs: Need[]; restates?: Restate[] } & Spent)
@@ -213,12 +215,30 @@ export class Ledger {
 	 * Record a query in the open folder, which makes it the current one. Text typed before in this folder, the same
 	 * up to case and spacing, keeps its id. Returns the id, which what follows under it refers to.
 	 */
-	recordQuery(text: string): string {
-		const same = normalizeQuery(text);
-		const known = this.events.findLast((e): e is Query => e.kind === "query" && e.folder === this.folder && normalizeQuery(e.text) === same);
+	recordQuery(text: string, parent?: string): string {
+		const known = this.queryNamed(text);
 		const id = known?.id ?? randomUUID();
-		this.add({ kind: "query", id, text, ...(this.folder && { folder: this.folder }) });
+		const under = known ? known.parent : parent;
+		this.add({ kind: "query", id, text, ...(this.folder && { folder: this.folder }), ...(under && { parent: under }) });
 		return id;
+	}
+
+	/** The query of the open folder typed as this text before, up to case and spacing. */
+	queryNamed(text: string): Query | undefined {
+		const same = normalizeQuery(text);
+		return this.events.findLast((e): e is Query => e.kind === "query" && e.folder === this.folder && normalizeQuery(e.text) === same);
+	}
+
+	/** A query of the open folder by its id, as it was last recorded. */
+	query(id: string | undefined): Query | undefined {
+		return id === undefined ? undefined : this.events.findLast((e): e is Query => e.kind === "query" && e.id === id && e.folder === this.folder);
+	}
+
+	/** The way to a query: the query it is a detour of, and so on up to the one it began from, then the query itself. */
+	trail(id: string | undefined): Query[] {
+		const trail: Query[] = [];
+		for (let q = this.query(id); q && !trail.includes(q); q = this.query(q.parent)) trail.unshift(q);
+		return trail;
 	}
 
 	recordRead(ref: Ref): void {
@@ -242,10 +262,14 @@ export class Ledger {
 		return this.events.findLast((e): e is Query => e.kind === "query" && e.folder === this.folder);
 	}
 
+	/** The latest map under a query. */
+	mapOf(query: string | undefined): Extract<LedgerEvent, { kind: "mapped" }> | undefined {
+		return query ? this.events.findLast((e): e is Extract<LedgerEvent, { kind: "mapped" }> => e.kind === "mapped" && e.query === query) : undefined;
+	}
+
 	/** The paths the latest map under a query proposed. */
 	pathsOf(query: string | undefined): Ref[] {
-		const mapped = query ? this.events.findLast((e) => e.kind === "mapped" && e.query === query) : undefined;
-		return mapped?.kind === "mapped" ? mapped.paths : [];
+		return this.mapOf(query)?.paths ?? [];
 	}
 
 	/**
@@ -294,7 +318,10 @@ export class Ledger {
 		const entries = this.events.filter((e) => e.kind === "query" || e.kind === "note" || e.kind === "judged");
 		const from = entries.length > FOR_GUIDE_ENTRIES ? this.events.indexOf(entries.at(-FOR_GUIDE_ENTRIES)!) : 0;
 		for (const e of this.events.slice(from)) {
-			if (e.kind === "query") lines.push(`searched for: ${e.text}`);
+			if (e.kind === "query") {
+				const from = this.query(e.parent);
+				lines.push(`searched for: ${e.text}${from ? `, a detour on their way to: ${from.text}` : ""}`);
+			}
 			// With the understanding, reads are told as where the person stands below, so they are not listed here.
 			if (e.kind === "read" && !understanding) {
 				const loc = catalog.locate(e.path);

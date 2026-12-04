@@ -8,7 +8,7 @@ import { type Choice, choose, type Overrides, type Scope, saveModel, saveThinkin
 import { type LabelRequest, type Labels, writeLabels } from "./labels.ts";
 import { deviceId, limitsOf, readConfig } from "./config.ts";
 import { Understanding } from "./graph.ts";
-import { createGuide, type GuideEvent, type GuideSetup, type Approve, type Judged, type Outcome, type Proposal, TASKS, type Task, type TaskRun } from "./guide.ts";
+import { createGuide, type Detour, type GuideEvent, type GuideSetup, type Approve, type Judged, type Outcome, type Proposal, TASKS, type Task, type TaskRun } from "./guide.ts";
 import { type Outside } from "./guide-tools.ts";
 import { NAME } from "./identity.ts";
 import { type Capture, Ledger, type LedgerEvent, type NewEvent, refsOf, type Usage } from "./ledger.ts";
@@ -73,11 +73,15 @@ export type SessionEvent =
 	| { type: "recorded"; event: LedgerEvent }
 	| { type: "settings"; what: "model" | "thinking" | "outside" };
 
-/** A path to put in front of the person. first: a judged note contradicts it or leaves it out. */
+/**
+ * A path to put in front of the person. first: a judged note contradicts it or leaves it out. back: on a detour, the
+ * map of a query it is on the way to has it too, so it is also on the way back.
+ */
 export interface PathItem {
 	ref: Ref;
 	passage: Passage;
 	first: boolean;
+	back?: boolean;
 }
 
 export interface SearchResult {
@@ -142,6 +146,10 @@ export interface Session {
 	addFile(path: string): Promise<{ rel: string; run?: TaskRun<string[]> }>;
 	/** Makes an earlier query of this folder current again, with its latest paths. Returns what is offered now. */
 	resume(query: string): PathItem[];
+	/** Leaves the current detour unfinished and goes back to the query it is a detour of. Returns what is offered now. */
+	back(): PathItem[];
+	/** How many passages a query of this folder has to read now. */
+	left(query: string): number;
 	/** Records a query without mapping it, for a note judged under it. */
 	recordQuery(text: string): string;
 	/** Records a query and a map made without a model, for tests. */
@@ -151,7 +159,10 @@ export interface Session {
 	abort(): void;
 	/** The paths to show now, recorded as offered. */
 	offer(): PathItem[];
-	/** Records the passage as read and returns what is offered after it. */
+	/**
+	 * Records the passage as read and returns what is offered after it. A detour left with nothing to read is done:
+	 * the query it is a detour of is current again, and its paths are offered. So too after a note and a revision.
+	 */
 	read(ref: Ref): PathItem[];
 	/** Adds a web source the person named. Returns its reading copy. */
 	add(url: string): Promise<string>;
@@ -242,16 +253,47 @@ export function createSession(options: SessionOptions): Session {
 		ledger.add(event);
 	};
 
-	const offer = (): PathItem[] => {
-		const here = (ref: Ref) => catalog.locate(ref) !== undefined;
-		const fringe = understanding.fringe(targets, undefined, { current: ledger.currentQuery()?.id, available: here });
+	const here = (ref: Ref) => catalog.locate(ref) !== undefined;
+	/** What a query's latest map offers now, without the passages a note put first. */
+	const fringeOf = (query: string | undefined, paths: Ref[]) => understanding.fringe(paths, undefined, { current: query, available: here });
+	/** Passages on the maps of the queries a detour is on the way to. */
+	const onWayBack = (query: string | undefined): Set<string> => {
+		const keys = new Set<string>();
+		for (const q of ledger.trail(query).slice(0, -1)) {
+			const mapped = ledger.mapOf(q.id);
+			if (mapped) for (const ref of [...mapped.paths, ...mapped.needs.flatMap((n) => [n.passage, n.needs])]) keys.add(refKey(ref));
+		}
+		return keys;
+	};
+	/** The paths to show now, without recording them. */
+	const pending = (): PathItem[] => {
+		const current = ledger.currentQuery()?.id;
 		const isFirst = new Set(first.map(refKey));
-		const items = uniqueRefs([...first, ...fringe]).flatMap((ref) => {
+		const back = onWayBack(current);
+		return uniqueRefs([...first, ...fringeOf(current, targets)]).flatMap((ref) => {
 			const passage = catalog.passage(ref);
-			return passage ? [{ ref, passage, first: isFirst.has(refKey(ref)) }] : [];
+			return passage ? [{ ref, passage, first: isFirst.has(refKey(ref)), ...(back.has(refKey(ref)) && { back: true }) }] : [];
 		});
+	};
+	const offer = (): PathItem[] => {
+		const items = pending();
 		ledger.add({ kind: "offered", paths: items.map((p) => p.ref) });
 		return items;
+	};
+	/** Makes a query current again with its latest paths. */
+	const takeUp = (query: { id: string; text: string }) => {
+		recordQuery(query.text);
+		targets = ledger.pathsOf(query.id);
+		first = [];
+	};
+	/** Closes every detour left with nothing to read, back to the query it is a detour of, then offers. */
+	const settle = (): PathItem[] => {
+		for (;;) {
+			const parent = ledger.query(ledger.currentQuery()?.parent);
+			if (!parent || pending().length) break;
+			takeUp(parent);
+		}
+		return offer();
 	};
 
 	const choice = (task: Task) => choose(task, runtime, configDir, overrides);
@@ -328,6 +370,26 @@ export function createSession(options: SessionOptions): Session {
 
 	const ran = (outcome: Outcome<unknown>) => outcome.kind === "done" || outcome.kind === "none";
 	const recordQuery = (text: string) => ledger.recordQuery(text);
+	/**
+	 * Records what the person typed as the query now. New words typed while the current query still has passages to
+	 * read are a detour of it; words typed before are the query they were, wherever it sits.
+	 */
+	const enter = (text: string): string => {
+		const current = ledger.currentQuery();
+		const parent = !ledger.queryNamed(text) && current && pending().length ? current.id : undefined;
+		const id = ledger.recordQuery(text, parent);
+		targets = ledger.pathsOf(id);
+		first = [];
+		return id;
+	};
+	/** How a detour is told to the guide; nothing for a query that is not one. */
+	const detourOf = (query: string): Detour | undefined => {
+		const way = ledger.trail(query).slice(0, -1).reverse();
+		if (!way.length) return undefined;
+		const read = ledger.events.findLast((e) => e.kind === "read" && e.query === way[0].id);
+		const loc = read?.kind === "read" ? catalog.locate(read.path) : undefined;
+		return { to: way.map((q) => q.text), ...(loc && { after: locatorId(loc) }) };
+	};
 	const common = (chosen: Choice) => ({
 		model: chosen.model,
 		thinking: chosen.thinking,
@@ -384,14 +446,16 @@ export function createSession(options: SessionOptions): Session {
 			if (busy) throw new Error("the guide is working");
 			const text = query.trim();
 			if (!text) throw new Error("nothing to search for");
-			const queryId = recordQuery(text);
+			const queryId = enter(text);
 			added = [];
-			return runTask("map", (chosen) => guide.map({ ...common(chosen), query: text, queryId }, emit), (run) => {
-				if (!ran(run.outcome)) return { queryId, run, paths: [], added: [...added] };
+			const detour = detourOf(queryId);
+			return runTask("map", (chosen) => guide.map({ ...common(chosen), query: text, queryId, ...(detour && { detour }) }, emit), (run) => {
+				// A detour that found nothing, or failed, goes back to the query it is a detour of.
+				if (!ran(run.outcome)) return { queryId, run, paths: detour ? settle() : [], added: [...added] };
 				const proposal = run.outcome.kind === "done" ? run.outcome.value : EMPTY;
 				add({ kind: "mapped", query: queryId, paths: proposal.paths, needs: proposal.needs, restates: proposal.restates, usage: run.usage, model: run.model, thinking: run.thinking });
 				targets = proposal.paths;
-				return { queryId, run, paths: offer(), added: [...added] };
+				return { queryId, run, paths: settle(), added: [...added] };
 			});
 		},
 		async note(text, { approve, from, about }) {
@@ -399,8 +463,9 @@ export function createSession(options: SessionOptions): Session {
 			if (about) ledger.noteUnits(catalog, [about]);
 			const noteId = ledger.recordNote(text, from, about);
 			const asked = ledger.currentQuery();
+			const way = ledger.query(asked?.parent);
 			const on = about && catalog.locate(about);
-			return runTask("judge", (chosen) => guide.judge({ ...common(chosen), note: text, query: asked?.text, about: on ? locatorId(on) : undefined, approve }, emit), (run) => {
+			return runTask("judge", (chosen) => guide.judge({ ...common(chosen), note: text, query: asked?.text, ...(way && { on: way.text }), about: on ? locatorId(on) : undefined, approve }, emit), (run) => {
 				if (!ran(run.outcome)) return { noteId, run, paths: [] };
 				const judged = run.outcome.kind === "done" ? run.outcome.value : undefined;
 				first = [];
@@ -414,18 +479,24 @@ export function createSession(options: SessionOptions): Session {
 						first = uniqueRefs([...judgement.opposes, ...judgement.missing]).filter((ref) => !rejected.has(refKey(ref)));
 					}
 				}
-				return { noteId, run, paths: offer() };
+				return { noteId, run, paths: settle() };
 			});
 		},
 		resume(query) {
 			if (busy) throw new Error("the guide is working");
 			const asked = ledger.events.findLast((e) => e.kind === "query" && e.id === query);
 			if (asked?.kind !== "query") throw new Error("no such query");
-			recordQuery(asked.text);
-			targets = ledger.pathsOf(query);
-			first = [];
+			takeUp(asked);
 			return offer();
 		},
+		back() {
+			if (busy) throw new Error("the guide is working");
+			const parent = ledger.query(ledger.currentQuery()?.parent);
+			if (!parent) throw new Error("not on a detour");
+			takeUp(parent);
+			return offer();
+		},
+		left: (query) => fringeOf(query, ledger.pathsOf(query)).length,
 		judgements() {
 			const notes = new Map(ledger.events.flatMap((e) => (e.kind === "note" ? [[e.id, e.text] as const] : [])));
 			return ledger.events
@@ -440,7 +511,7 @@ export function createSession(options: SessionOptions): Session {
 			ledger.add({ kind: "verdict", judgement, rejects });
 			const rejected = new Set(rejects.map(refKey));
 			first = first.filter((ref) => !rejected.has(refKey(ref)));
-			return offer();
+			return settle();
 		},
 		transcribe,
 		async addFile(path) {
@@ -463,10 +534,10 @@ export function createSession(options: SessionOptions): Session {
 		},
 		recordQuery,
 		recordMap(query, proposal) {
-			const queryId = recordQuery(query);
+			const queryId = enter(query);
 			add({ kind: "mapped", query: queryId, paths: proposal.paths, needs: proposal.needs, restates: proposal.restates });
 			targets = proposal.paths;
-			return { queryId, paths: offer(), added: [] };
+			return { queryId, paths: settle(), added: [] };
 		},
 		get busy() {
 			return busy;
@@ -481,7 +552,7 @@ export function createSession(options: SessionOptions): Session {
 			ledger.noteUnits(catalog, [ref]);
 			ledger.recordRead(ref);
 			first = first.filter((r) => refKey(r) !== refKey(ref));
-			return offer();
+			return settle();
 		},
 		async add(url) {
 			const view = await room.addWeb(url);

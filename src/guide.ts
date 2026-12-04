@@ -185,8 +185,23 @@ export interface TranscribeInput extends Chosen {
 	/** The person's own notes, or pages of a source they study. */
 	of: "note" | "source";
 }
+/** A query typed while another still had passages to read: the queries it is on the way to, nearest first. */
+export interface Detour {
+	to: string[];
+	/** The passage read last on the way, where the person likely met what they typed now. */
+	after?: string;
+}
+
+/** How a detour is told to the guide. */
+export function detourNote(d: Detour): string {
+	const way = d.to.map((t, i) => (i === 0 ? `"${t}"` : `, which is on their way to "${t}"`)).join("");
+	const after = d.after ? `, right after reading ${d.after} there` : "";
+	return `This is a detour: they typed it on their way to ${way}${after}. Once it is done they go back to "${d.to[0]}". Map what they are after now, in the sense it has where they met it, not the way to "${d.to[0]}" again; a passage on that way which answers it belongs here too, and is shown as also on the way back.`;
+}
+
 export interface MapInput extends Common {
 	query: string;
+	detour?: Detour;
 	/** For today's date in the prompt; now when not given. */
 	now?: Date;
 }
@@ -203,6 +218,8 @@ export type Approve = (judgement: Judgement, signal: AbortSignal) => Promise<Ref
 export interface JudgeInput extends Common {
 	note: string;
 	query?: string;
+	/** The query the current one is a detour of. */
+	on?: string;
 	/** Where the note was written: the passage it is about, as the guide is to find it. */
 	about?: string;
 	approve: Approve;
@@ -425,7 +442,8 @@ export function createGuide(setup: GuideSetup): Guide {
 			const turn: Turn = { current: input.queryId, shown: new Set(), outside: Boolean(input.outside) };
 			const tools = toolsFor(input, offerPathsTool(setup.catalog, setup.understanding, turn, setup.limits), turn, [assumeReaderTool(turn)]);
 			const limits = limitsNote(setup.limits ?? {}, Boolean(input.outside));
-			const prompt = `The person typed: ${input.query}\n\nToday is ${today(input.now)}.\n\nThe person's record so far:\n${input.record}${outsideNote(input)}${limits}`;
+			const detour = input.detour ? `\n\n${detourNote(input.detour)}` : "";
+			const prompt = `The person typed: ${input.query}${detour}\n\nToday is ${today(input.now)}.\n\nThe person's record so far:\n${input.record}${outsideNote(input)}${limits}`;
 			return run<Proposal>("map", input, tools, prompt, onEvent);
 		},
 		judge(input, onEvent) {
@@ -436,7 +454,8 @@ export function createGuide(setup: GuideSetup): Guide {
 				const empty = judgement.supports.length + judgement.opposes.length + judgement.missing.length === 0;
 				return empty ? judgement : { ...judgement, rejects: await input.approve(judgement, signal) };
 			};
-			const context = input.query ? `while searching for: ${input.query}` : "while not searching for anything";
+			const on = input.on ? `, a detour on their way to: ${input.on}` : "";
+			const context = input.query ? `while searching for: ${input.query}${on}` : "while not searching for anything";
 			const about = input.about ? `\n\nThey wrote it on this passage, which they may be saying they already know: ${input.about}. Check it there first.` : "";
 			const prompt = `The person wrote this note in their own words ${context}${about}\n\nNote: ${input.note}\n\nThe person's record so far:\n${input.record}\n\nJudge the note with judge_claim.${outsideNote(input)}`;
 			return run<Judged>("judge", input, tools, prompt, onEvent, { review });
