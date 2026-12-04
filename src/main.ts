@@ -1,0 +1,50 @@
+#!/usr/bin/env node
+// Entry point: opens the sources folder given (or the current one) and starts the interface, opening it again when
+// the store changes under it (/data).
+import { resolve } from "node:path";
+import { styleText } from "node:util";
+import { configDir, dataDir } from "./config.ts";
+import { RecordError } from "./ledger.ts";
+import { createRuntime } from "./models.ts";
+import { createSession, openWorkspace, type Workspace } from "./session.ts";
+import { setAside } from "./store.ts";
+import { askToSetAside, startTui } from "./tui.ts";
+
+const dim = (s: string) => styleText("dim", s, { stream: process.stderr });
+const fail = (error: unknown): never => {
+	process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+	process.exit(1);
+};
+
+process.title = "omo";
+
+const root = resolve(process.argv[2] ?? ".");
+
+/** The folder opened; a record omo cannot read is set aside first if the person says so. */
+async function open(): Promise<Workspace> {
+	try {
+		return await openWorkspace({ root, data: dataDir() });
+	} catch (error) {
+		if (!(error instanceof RecordError)) throw error;
+		if (!(await askToSetAside(error.message))) process.exit(0);
+		setAside(dataDir());
+		return openWorkspace({ root, data: dataDir() });
+	}
+}
+
+const runtime = await createRuntime({ dir: configDir() }).catch(fail);
+for (const problem of runtime.problems) process.stderr.write(dim(`${problem}\n`));
+for (;;) {
+	const workspace = await open().catch(fail);
+	for (const notice of workspace.notices) process.stderr.write(dim(`${notice}\n`));
+	const session = (() => {
+		try {
+			return createSession({ workspace, runtime, configDir: configDir() });
+		} catch (error) {
+			return fail(error);
+		}
+	})();
+	const next = await new Promise<"quit" | "reopen">((done) => startTui({ session, onQuit: () => done("quit"), onReopen: () => done("reopen") }));
+	await session.dispose();
+	if (next === "quit") process.exit(0);
+}

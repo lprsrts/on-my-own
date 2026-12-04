@@ -1,0 +1,37 @@
+# A tag v<version> (made with `npm version <patch|minor|major>` and pushed with `git push --follow-tags`) is tested,
+# packed, released on GitHub with the tarball and generated notes, and published to npm with provenance.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+          cache: npm
+          registry-url: https://registry.npmjs.org
+      - run: npm ci --ignore-scripts
+      - name: Tag matches package.json
+        run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+      - run: npm run check
+      - run: npm test
+      - name: Pack
+        run: npm pack
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" on-my-own-*.tgz --title "on-my-own $GITHUB_REF_NAME" --generate-notes
+      - name: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish on-my-own-*.tgz --provenance --access public

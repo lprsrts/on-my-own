@@ -1,0 +1,1034 @@
+// The terminal interface: pi-tui's editor with command completion, omo's theme, selectors and message boxes, and
+// omo's path list, passages and status line on top.
+// Every string shown is either a fixed label, the person's own words, or verbatim source text. The guide's tool calls
+// are shown by name and the sources they look at, never by what the model wrote in them; its judgement of a note is
+// shown as the passages it points at, for the person to keep or reject one by one.
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, sep } from "node:path";
+import {
+	type Component,
+	Container,
+	Editor,
+	getCapabilities,
+	getNativeClipboard,
+	hyperlink,
+	Image,
+	Loader,
+	Markdown,
+	matchesKey,
+	ProcessTerminal,
+	SelectList,
+	Spacer,
+	type Terminal,
+	Text,
+	truncateToWidth,
+	type TUI,
+	TuiMainScreen,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
+import { createAuth } from "./auth.ts";
+import { droppedFiles, escapePath, type FileSpan, fileSpans, replaceFiles } from "./media.ts";
+import { Border, ChoiceSelector, ModelSelector, ThinkingSelector, UserMessage, VerdictSelector } from "./components.ts";
+import { dataDir, readConfig } from "./config.ts";
+import type { Scope } from "./choices.ts";
+import {
+	CommandCompletion,
+	exactLevel,
+	exactModel,
+	modelId,
+	modelLabel,
+	scopeLabel,
+	scopeLevels,
+	scopeModel,
+	scopeThinking,
+	slashCommands,
+	splitScope,
+	TASK_SHORT,
+	thinkingOf,
+} from "./commands.ts";
+import { type Approve, type Judgement, TASKS, type Task, type TaskRun } from "./guide.ts";
+import { type Ref, refKey } from "./units.ts";
+import { formulaImage, inlineFormulas, type Piece, splitFormulas, subSup } from "./math.ts";
+import type { ChatModel, ThinkingLevel } from "./models.ts";
+import type { Visit } from "./ledger.ts";
+import type { JudgementItem, PathItem, Session } from "./session.ts";
+import { deleteAside, deleteStore, formatBytes, setAside, viewStore } from "./store.ts";
+import { createTheme, keyHint, type Paint, themeMode } from "./theme.ts";
+import { firstLine, groupPlaces, inlineMarkdown, isMarkdown, label, mark, origin, type Place, placeOf, placeOfRead, PLAIN, pageImage, recordLine, textFragmentLink, viewableImage } from "./view.ts";
+
+/** What plain text typed at the prompt is taken as. Shift+tab cycles through these. */
+const INPUTS = ["query", "note", "source"] as const;
+type InputMode = (typeof INPUTS)[number];
+const INPUT_HINT: Record<InputMode, string> = {
+	query: "query",
+	note: "note · type, or drop a photo, PDF or recording",
+	source: "source · a web address, or drop a file",
+};
+
+/** Source lines with their line numbers in a gutter, as an editor shows a file. For local text files. */
+const numbered = (lines: string[], start: number, gutter: Paint): Component => ({
+	render(width) {
+		const digits = String(start + lines.length - 1).length;
+		const room = Math.max(1, width - digits - 3);
+		return lines.flatMap((line, i) => {
+			const wrapped = wrapTextWithAnsi(line.replaceAll("\t", "    "), room);
+			return (wrapped.length ? wrapped : [""]).map(
+				(part, at) => ` ${gutter(at === 0 ? String(start + i).padStart(digits) : " ".repeat(digits))}  ${part}`,
+			);
+		});
+	},
+	invalidate() {},
+});
+
+/** Another component's lines behind a bar: verbatim text whose line numbers would mean nothing to the reader. */
+const quoted = (inner: Component, bar: Paint): Component => ({
+	render: (width) => inner.render(Math.max(1, width - 2)).map((line) => ` ${bar("┃")}${line}`),
+	invalidate: () => inner.invalidate(),
+});
+
+/** A grey that reads on a dark and on a light terminal, whose own background colour is not known. */
+const FORMULA_COLOR = "#9e9e9e";
+/** Lines of text one ex stands for, with half as much again so that indices in a tall formula stay readable. */
+const ROWS_PER_EX = 1.5 / 2.2;
+
+/** A formula set on its own lines: as it stands in the source until its image is drawn, and for good where the terminal shows no images. */
+class Formula implements Component {
+	private shown: Component;
+	private drawn = false;
+	constructor(piece: Extract<Piece, { kind: "formula" }>, tui: TUI, dim: Paint) {
+		this.shown = new Text(piece.source, 1, 0);
+		if (!getCapabilities().images) return;
+		void formulaImage(piece.tex, FORMULA_COLOR)
+			.then((image) => {
+				if (!image) return;
+				const rows = Math.max(1, Math.round(image.heightEx * ROWS_PER_EX));
+				this.shown = new Image(Buffer.from(image.png).toString("base64"), "image/png", { fallbackColor: dim }, { maxHeightCells: rows, maxWidthCells: 200 });
+				this.drawn = true;
+				tui.requestRender();
+			})
+			.catch(() => {});
+	}
+	render(width: number): string[] {
+		// The image starts where the text around it starts, one column in.
+		return this.drawn ? this.shown.render(width - 1).map((line) => ` ${line}`) : this.shown.render(width);
+	}
+	invalidate(): void {
+		this.shown.invalidate();
+	}
+}
+
+/** The prompt with what it takes written into its top edge. */
+class LabelledEditor extends Editor {
+	label = "";
+	protected override renderTopBorder(width: number, hiddenLineCount: number): string {
+		// A label too long for the terminal is cut, not dropped: the mode must stay named.
+		if (!this.label || width < 12) return super.renderTopBorder(width, hiddenLineCount);
+		const label = ` ${truncateToWidth(this.label, width - 6)} `;
+		return this.borderColor(`──${label}${"─".repeat(width - visibleWidth(label) - 2)}`);
+	}
+}
+
+/** One line: settings on the left, the keys that apply now on the right. The keys win the space; the settings are cut. */
+class StatusLine implements Component {
+	left = "";
+	right = "";
+	render(width: number): string[] {
+		const right = truncateToWidth(this.right, Math.max(0, width - 2));
+		const room = width - visibleWidth(right) - 3;
+		const left = room > 0 ? truncateToWidth(` ${this.left}`, room) : "";
+		return [`${left}${" ".repeat(Math.max(1, width - visibleWidth(left) - visibleWidth(right) - 1))}${right}`];
+	}
+	invalidate(): void {}
+}
+
+interface TuiOptions {
+	session: Session;
+	onQuit(): void;
+	/** Called after the screen is put away when the store changed under the open folder: open it again. */
+	onReopen?(): void;
+	/** The terminal to draw on. Defaults to the process's own. */
+	terminal?: Terminal;
+}
+
+interface Tui {
+	tui: TUI;
+	/** Resolves when nothing is under way. */
+	idle(): Promise<void>;
+}
+
+/** Text cut in the middle to fit, so both ends of a path stay readable; marked "...", as pi-tui marks a cut. */
+const middleCut = (text: string, max: number): string => {
+	if (text.length <= max) return text;
+	if (max < 5) return "";
+	const head = Math.ceil((max - 3) / 2);
+	return `${text.slice(0, head)}...${text.slice(text.length - (max - 3 - head))}`;
+};
+
+/** The first line of a text, at most 60 characters, for a row in a list. */
+const short = (text: string) => {
+	const line = text.split("\n")[0] ?? "";
+	return line.length > 60 ? `${line.slice(0, 57)}...` : line;
+};
+
+/** A recorded time's day where the person is, as YYYY-MM-DD. */
+const day = (at: string) => new Date(at).toLocaleDateString("sv");
+
+/** How many of the folder's latest queries are shown when it opens; the rest are under /history. */
+const RECENT_QUERIES = 10;
+
+/** One line of text worked out for the width it is drawn at. */
+const oneLine = (line: (width: number) => string): Component => ({
+	render: (width) => [truncateToWidth(` ${line(width)}`, width)],
+	invalidate() {},
+});
+
+/** A path under the home folder written from ~. */
+const tilde = (path: string) => (path === homedir() || path.startsWith(homedir() + sep) ? `~${path.slice(homedir().length)}` : path);
+
+/**
+ * Before a folder is opened, when the record cannot be read: says why and asks whether to set it aside and start a
+ * new one. Resolves true to go on.
+ */
+export function askToSetAside(problem: string, terminal: Terminal = new ProcessTerminal()): Promise<boolean> {
+	const theme = createTheme(themeMode(readConfig().theme));
+	const tui = new TuiMainScreen(terminal);
+	return new Promise((resolve) => {
+		const answer = (go: boolean) => {
+			tui.stop();
+			resolve(go);
+		};
+		tui.addChild(new Text(theme.dim(problem), 1, 0));
+		const choose = new ChoiceSelector({
+			title: "Set it aside and start a new record? Nothing is deleted.",
+			choices: ["Set aside", "Quit"],
+			theme,
+			cancel: "quit",
+			onSelect: (_, index) => answer(index === 0),
+			onCancel: () => answer(false),
+		});
+		tui.addChild(choose);
+		tui.setFocus(choose);
+		tui.start();
+	});
+}
+
+export function startTui(options: TuiOptions): Tui {
+	const { session } = options;
+	const { root, room, ledger, understanding, catalog } = session.workspace;
+	const theme = createTheme(themeMode(readConfig().theme));
+	const { markdown, dim, bold: strong } = theme;
+
+	const terminal = options.terminal ?? new ProcessTerminal();
+	// pi-tui writes a crash log here when a line is wider than the terminal.
+	const tui: TUI = new TuiMainScreen(terminal, undefined, join(dataDir(), "logs"));
+	const log = new Container();
+	const listHolder = new Container();
+	const statusHolder = new Container();
+	const editorHolder = new Container();
+	const editor = new LabelledEditor(tui, theme.editor, { paddingX: 1 });
+	const commands = slashCommands(session);
+	editor.setAutocompleteProvider(new CommandCompletion(commands, root));
+	const status = new StatusLine();
+
+	const folder = tilde(root);
+	terminal.setTitle(`omo · ${folder}`);
+	const count = session.workspace.sources;
+	tui.addChild(oneLine((width) => {
+		const rest = ` · ${count} ${count === 1 ? "source" : "sources"}`;
+		return dim(`omo · ${middleCut(folder, width - 2 - visibleWidth(`omo · ${rest}`))}${rest}`);
+	}));
+	tui.addChild(log);
+	tui.addChild(listHolder);
+	tui.addChild(statusHolder);
+	tui.addChild(editorHolder);
+	tui.addChild(status);
+	editorHolder.addChild(editor);
+	tui.setFocus(editor);
+
+	let mode: InputMode = "query";
+	const inputColor: Record<InputMode, Paint> = { query: dim, note: markdown.heading, source: markdown.link };
+	// How many passages the last map found, for saying why nothing is offered.
+	let found = 0;
+	let list: SelectList | undefined;
+	/** The paths on the list now, and the one read last from it. */
+	let shown: PathItem[] = [];
+	let lastRead: PathItem | undefined;
+	// Whether the keyboard is on the prompt (true) or on the path list.
+	let onPrompt = true;
+	let running: Promise<void> | undefined;
+	let loader: Loader | undefined;
+
+	const modelName = (task: Task) => {
+		const thinking = thinkingOf(session, task);
+		return thinking === "off" ? modelId(session, task) : `${modelId(session, task)}:${thinking}`;
+	};
+	/**
+	 * The one line under the prompt: outside sources, what the guide has cost, each task's model, and the keys that
+	 * apply. When it does not fit, the model names are cut first; /model shows them.
+	 */
+	const showSettings = () => {
+		const cost = session.usage().cost;
+		status.left = dim(
+			[
+				`outside ${session.outside ? "on" : "off"}`,
+				...(cost > 0 ? [`$${cost.toFixed(3)}`] : []),
+				// Tasks on the same model are named together, and the task names are left out when all are.
+				...(() => {
+					const byModel = Map.groupBy(TASKS, modelName);
+					if (byModel.size === 1) return [...byModel.keys()];
+					return [...byModel].map(([model, tasks]) => `${tasks.map((t) => TASK_SHORT[t]).join(", ")} ${model}`);
+				})(),
+			].join(" · "),
+		);
+		const hint = (key: string, description: string) => keyHint(theme, key, description);
+		const keys = approving
+			? [hint("ctrl+c", "stop")]
+			: running
+			? [hint("esc", "stop")]
+			: onPrompt
+				? [hint("shift+tab", "mode"), ...(list ? [hint("↓", "paths")] : [])]
+				: [hint("enter", "read"), hint("tab", "I know this"), hint("esc", "prompt")];
+		status.right = keys.join(dim(" · "));
+		// The prompt's border shows the mode in its colour and names it.
+		editor.borderColor = inputColor[mode];
+		editor.label = mode === "note" && about ? `note on ${label(room, about.passage)}` : INPUT_HINT[mode];
+	};
+
+	/** Sets a new entry off from the one before it; the first sits right under the header. */
+	const entry = () => {
+		if (log.children.length) log.addChild(new Spacer(1));
+	};
+
+	const say = (text: string) => {
+		statusHolder.clear();
+		statusHolder.addChild(new Text(dim(text), 1, 0));
+		tui.requestRender();
+	};
+
+	/**
+	 * The passage as it is put on screen: its origin as a link, then the source itself. A local text file is shown
+	 * with its line numbers, a web page behind a bar, a PDF page as the page itself.
+	 */
+	function passageView(item: PathItem): Component[] {
+		const p = item.passage;
+		const from = origin(room, p);
+		if (from.kind === "text") {
+			const header = new Text(strong(hyperlink(label(room, p), `${from.href}#L${p.startLine}`)), 1, 0);
+			// Shown as written, in the terminal's own text colour: code is not coloured. Markdown's emphasis is drawn.
+			const lines = p.text.split("\n");
+			return [header, numbered(isMarkdown(p.file) ? lines.map((line) => inlineMarkdown(line, markdown)) : lines, p.startLine, dim)];
+		}
+		if (from.kind === "web") {
+			const header = new Text(strong(hyperlink(from.label, textFragmentLink(from.url, p.text))), 1, 0);
+			// Formulas on their own lines are drawn; the text around them is formatted, with short formulas in Unicode.
+			const body = new Container();
+			for (const piece of splitFormulas(p.text)) {
+				if (piece.kind === "text" && piece.text.trim() === "") continue;
+				if (body.children.length) body.addChild(new Spacer(1));
+				body.addChild(piece.kind === "formula" ? new Formula(piece, tui, dim) : new Markdown(inlineFormulas(subSup(piece.text)), 1, 0, markdown));
+			}
+			return [header, quoted(body, markdown.quoteBorder)];
+		}
+		const header = new Text(strong(hyperlink(from.label, from.href)), 1, 0);
+		// An image source is shown as itself: the text the guide searched was read from it by a model.
+		if (from.kind === "image") {
+			const png = getCapabilities().images ? viewableImage(from.file) : undefined;
+			return png ? [header, new Image(Buffer.from(png).toString("base64"), "image/png", { fallbackColor: dim })] : [header];
+		}
+		// PDF text loses formulas and layout, so show the page itself where the terminal can; the header opens the page.
+		const text = quoted(new Text(p.text, 1, 0), markdown.quoteBorder);
+		if (!getCapabilities().images) return [header, text];
+		try {
+			const { png } = pageImage(room, { ...p, ref: item.ref }, from);
+			// As wide as the terminal: pi-tui's own limit is 60 columns.
+			return [header, new Image(Buffer.from(png).toString("base64"), "image/png", { fallbackColor: dim }, { maxWidthCells: Number.MAX_SAFE_INTEGER })];
+		} catch {
+			return [header, text];
+		}
+	}
+
+	function showPaths(passages: PathItem[]): void {
+		listHolder.clear();
+		list = undefined;
+		shown = passages;
+		if (passages.length === 0) {
+			// Kept in the history, under the query it answers; after passages, set off from the last one.
+			if (found) log.addChild(new Spacer(1));
+			log.addChild(new Text(dim(found === 0 ? "no paths found" : "you have read every passage found · write a note on what you understood"), 1, 0));
+			onPrompt = true;
+			tui.setFocus(editor);
+			showSettings();
+			return;
+		}
+		const made = new SelectList(
+			passages.map((p, i) => ({ value: String(i), label: `${mark(understanding, p)} ${label(room, p.passage)}`, description: isMarkdown(p.passage.file) ? inlineMarkdown(firstLine(p.passage), PLAIN) : firstLine(p.passage) })),
+			Math.min(passages.length, 10),
+			theme.selectList,
+			// Wide enough for the origin of every path; the first line of the passage takes what is left.
+			{ minPrimaryColumnWidth: 24, maxPrimaryColumnWidth: 56 },
+		);
+		made.onSelect = (item) => {
+			const passage = passages[Number(item.value)];
+			lastRead = passage;
+			log.addChild(new Spacer(1));
+			for (const part of passageView(passage)) log.addChild(part);
+			// Reading a passage can open the ones that needed it.
+			showPaths(session.read(passage.ref));
+			tui.requestRender();
+		};
+		made.onCancel = () => {
+			onPrompt = true;
+			tui.setFocus(editor);
+			showSettings();
+			tui.requestRender();
+		};
+		list = made;
+		listHolder.addChild(new Spacer(1));
+		listHolder.addChild(new Border(dim));
+		listHolder.addChild(made);
+		statusHolder.clear();
+		onPrompt = false;
+		tui.setFocus(made);
+		showSettings();
+	}
+
+	/** Runs one piece of work with the loader showing, one at a time. */
+	function run(message: string, work: () => Promise<void>): void {
+		if (running) return;
+		statusHolder.clear();
+		loader = new Loader(tui, markdown.heading, dim, message);
+		statusHolder.addChild(loader);
+		loader.start();
+		running = work()
+			.catch((error) => say(`error: ${error instanceof Error ? error.message : String(error)}`))
+			.finally(() => {
+				loader?.stop();
+				if (loader && statusHolder.children.includes(loader)) statusHolder.clear();
+				loader = undefined;
+				running = undefined;
+				showSettings();
+				tui.requestRender();
+			});
+		showSettings();
+		tui.requestRender();
+	}
+	// The guide's tool calls under the query or note, one line per tool in a task: the sources it looked at, grouped,
+	// and how often it ran; marked when all its calls are done, or when one failed. Transcribing shows none: it reads
+	// only the files given.
+	type ToolLine = { line: Text; name: string; wheres: string[]; calls: number; running: Set<string>; failed: boolean };
+	let toolLines = new Map<string, ToolLine>();
+	const callTool = new Map<string, ToolLine>();
+	const drawTool = (t: ToolLine) => {
+		const where = t.name === "read" ? groupPlaces(t.wheres.map((w) => placeOfRead(room, w))).join("; ") : [...new Set(t.wheres.filter((w) => w !== "."))].join(", ");
+		const mark = t.running.size ? "·" : t.failed ? "✗" : "✓";
+		t.line.setText(dim([`${mark} ${t.name}`, where, t.calls > 1 && t.name !== "read" ? `×${t.calls}` : ""].filter(Boolean).join(" ")));
+	};
+	session.subscribe((event) => {
+		if (event.type === "task_start") {
+			toolLines = new Map();
+			return;
+		}
+		if (event.type === "retry") {
+			loader?.setMessage(`retrying in ${Math.round(event.delayMs / 1000)} s (${event.attempt}/${event.max})`);
+		} else if (event.type === "tool_limit") {
+			log.addChild(new Text(dim("tool limit reached"), 1, 0));
+		} else if (event.type === "tool" && event.task !== "transcribe") {
+			let tool = toolLines.get(event.name);
+			if (!tool) {
+				tool = { line: new Text("", 1, 0), name: event.name, wheres: [], calls: 0, running: new Set(), failed: false };
+				toolLines.set(event.name, tool);
+				log.addChild(tool.line);
+			}
+			tool.calls++;
+			if (event.where) tool.wheres.push(event.where);
+			tool.running.add(event.id);
+			callTool.set(event.id, tool);
+			drawTool(tool);
+		} else if (event.type === "tool_end") {
+			const tool = callTool.get(event.id);
+			if (!tool) return;
+			tool.running.delete(event.id);
+			tool.failed ||= event.error;
+			callTool.delete(event.id);
+			drawTool(tool);
+		} else return;
+		tui.requestRender();
+	});
+
+	const stopped = (run: TaskRun<unknown> | undefined) => run?.outcome.kind === "none" && run.outcome.stopped !== undefined;
+	/** Says how a task that gave no answer ended; false when it offers nothing new. */
+	const answered = (run: TaskRun<unknown> | undefined) => {
+		if (run?.outcome.kind === "failed") say(`error: ${run.outcome.error}`);
+		else if (run?.outcome.kind === "cancelled") say("stopped");
+		else {
+			if (stopped(run)) log.addChild(new Text(dim("no answer"), 1, 0));
+			return true;
+		}
+		return false;
+	};
+
+	const search = (query: string) =>
+		run("searching", async () => {
+			listHolder.clear();
+			list = undefined;
+			lastRead = undefined;
+			about = undefined;
+			const { run: task, paths, added } = await session.search(query);
+			if (!answered(task)) return;
+			// Sources the guide brought in from outside for this query, each with the search service that returned it.
+			if (added.length) log.addChild(new Text(dim(`added ${added.map((a) => `${new URL(a.url).hostname} (${a.provider})`).join(" · ")}`), 1, 0));
+			found = task?.outcome.kind === "done" ? task.outcome.value.paths.length : 0;
+			if (found) log.addChild(new Text(dim(`${found} ${found === 1 ? "passage" : "passages"} found · ${paths.length} to read now`), 1, 0));
+			showPaths(paths);
+		});
+
+	/** The transcription now in the prompt for the person to check; kept with the note they make of it. */
+	let checking: { id: string; text: string } | undefined;
+	/** While the person is asked about a judgement: esc then rejects it instead of stopping the task. */
+	let approving = false;
+	/** How the person's verdict reads in the history. */
+	const verdictLine = (kept: number, of: number) => (kept === of ? "accepted" : kept === 0 ? "rejected" : `accepted ${kept} of ${of}`);
+	/**
+	 * A judgement's passages put in the history, verbatim, under what it says of the note. Returns one row per passage
+	 * for the person to keep or reject: a fixed word and the passage's place.
+	 */
+	const showJudgement = (j: Judgement): { ref: Ref; row: string }[] => {
+		const groups: [string, string, Ref[]][] = [
+			["agrees with", "agrees", j.supports],
+			["contradicts", "contradicts", j.opposes],
+			["leaves out", "leaves out", j.missing],
+		];
+		const rows: { ref: Ref; row: string }[] = [];
+		for (const [title, short, refs] of groups) {
+			const items = refs.flatMap((ref) => {
+				const passage = catalog.passage(ref);
+				return passage ? [{ ref, passage, first: false }] : [];
+			});
+			if (!items.length) continue;
+			log.addChild(new Spacer(1));
+			log.addChild(new Text(markdown.heading(title), 1, 0));
+			for (const item of items) {
+				for (const part of passageView(item)) log.addChild(part);
+				rows.push({ ref: item.ref, row: `${short} · ${label(room, item.passage)}` });
+			}
+		}
+		return rows;
+	};
+	/**
+	 * The guide's judgement of a note, put to the person where the prompt is: every passage kept unless they reject it,
+	 * esc rejecting them all. Stopping the task takes the question away.
+	 */
+	const approve: Approve = (judgement, signal) =>
+		new Promise<Ref[]>((resolve) => {
+			const rows = showJudgement(judgement);
+			const answer = (rejected: boolean[]) => {
+				if (!approving) return;
+				approving = false;
+				signal.removeEventListener("abort", stopped);
+				restore();
+				log.addChild(new Spacer(1));
+				log.addChild(new Text(dim(verdictLine(rejected.filter((r) => !r).length, rows.length)), 1, 0));
+				loader?.setMessage("checking");
+				resolve(rows.filter((_, i) => rejected[i]).map((r) => r.ref));
+			};
+			const all = () => rows.map(() => true);
+			const stopped = () => answer(all());
+			approving = true;
+			showSettings();
+			signal.addEventListener("abort", stopped, { once: true });
+			loader?.setMessage("waiting for you");
+			show(
+				new VerdictSelector({
+					title: "Accept this judgement?",
+					rows: rows.map((r) => r.row),
+					cancel: "reject all",
+					theme,
+					onConfirm: answer,
+					onCancel: () => answer(all()),
+				}),
+			);
+		});
+
+	/** The passage a note being written is about: one the person says they know, or the one they just read. */
+	let about: PathItem | undefined;
+	// Only what the person keeps of a judgement changes what is offered next.
+	const note = (text: string) =>
+		run("checking", async () => {
+			listHolder.clear();
+			list = undefined;
+			const from = checking;
+			checking = undefined;
+			const on = about;
+			about = undefined;
+			const { run: task, paths } = await session.note(text, { approve, from, about: on?.ref });
+			if (!answered(task)) return;
+			const judged = task?.outcome.kind === "done" ? task.outcome.value : undefined;
+			if (judged && judged.supports.length + judged.opposes.length + judged.missing.length === 0) {
+				log.addChild(new Text(dim("nothing to check this note against"), 1, 0));
+			}
+			showPaths(paths);
+		});
+
+	/** /judgements: the judged notes of this folder, latest first; one picked shows its passages again to change what is kept. */
+	function judgementsCommand(): void {
+		const items = session.judgements();
+		if (!items.length) return say("no judged notes yet");
+		const count = (j: JudgementItem) => j.supports.length + j.opposes.length + j.missing.length;
+		const stands = (j: JudgementItem) => (j.rejects ? verdictLine(count(j) - j.rejects.length, count(j)) : "open");
+		const choices = items.map((j) => `${day(j.at)} · ${stands(j)} · ${short(j.note)}`);
+		show(new ChoiceSelector({ title: "Judged notes", choices, theme, onSelect: (_, index) => reviseJudgement(items[index]), onCancel: restore }));
+	}
+
+	/**
+	 * One query of the folder's history, in short: the passages read, by source and each once, the notes in full, each
+	 * judgement's answer. Reads between two notes are grouped together.
+	 */
+	function showVisit(v: Visit): void {
+		entry();
+		log.addChild(new Text(dim(`── ${day(v.at)} · ${v.query.text}`), 1, 0));
+		let reads: Place[] = [];
+		const showReads = () => {
+			for (const group of groupPlaces(reads)) log.addChild(new Text(dim(`read ${group}`), 1, 0));
+			reads = [];
+		};
+		for (const e of v.entries) {
+			if (e.kind === "read") {
+				const passage = catalog.passage(e.path);
+				if (passage) reads.push(placeOf(room, passage));
+				continue;
+			}
+			showReads();
+			if (e.kind === "note") log.addChild(new Text(`✎ ${e.text}`, 1, 0));
+			else {
+				const count = e.supports.length + e.opposes.length + e.missing.length;
+				const verdict = ledger.verdictOf(e.id);
+				log.addChild(new Text(dim(`judgement ${verdict ? verdictLine(count - verdict.rejects.length, count) : "open"}`), 1, 0));
+			}
+		}
+		showReads();
+	}
+
+	/** /history: every query of this folder, latest first. Picking one shows it and takes it up again. */
+	function historyCommand(): void {
+		const visits = ledger.history().reverse();
+		if (!visits.length) return say("no queries yet");
+		const count = (v: Visit, kind: "read" | "note") => v.entries.filter((e) => e.kind === kind).length;
+		const choices = visits.map((v) => {
+			const notes = count(v, "note");
+			return `${day(v.at)} · ${short(v.query.text)} · ${count(v, "read")} read, ${notes} ${notes === 1 ? "note" : "notes"}`;
+		});
+		show(
+			new ChoiceSelector({
+				title: "History",
+				choices,
+				theme,
+				cancel: "back",
+				onSelect: (_, index) => {
+					const v = visits[index];
+					restore();
+					showVisit(v);
+					found = ledger.pathsOf(v.query.id).length;
+					showPaths(session.resume(v.query.id));
+				},
+				onCancel: restore,
+			}),
+		);
+	}
+
+	function reviseJudgement(j: JudgementItem): void {
+		entry();
+		log.addChild(new UserMessage(`✎ ${j.note}`, theme));
+		const rows = showJudgement(j);
+		const was = new Set((j.rejects ?? []).map(refKey));
+		show(
+			new VerdictSelector({
+				title: "Change your answer?",
+				rows: rows.map((r) => r.row),
+				rejected: rows.map((r) => was.has(refKey(r.ref))),
+				cancel: "keep",
+				theme,
+				onConfirm: (rejected) => {
+					const paths = session.revise(j.id, rows.filter((_, i) => rejected[i]).map((r) => r.ref));
+					restore();
+					log.addChild(new Spacer(1));
+					log.addChild(new Text(dim(`now ${verdictLine(rejected.filter((r) => !r).length, rows.length)}`), 1, 0));
+					showPaths(paths);
+				},
+				onCancel: restore,
+			}),
+		);
+	}
+
+	/**
+	 * A note naming files, as a terminal pastes a dropped one: each file's name is replaced by what was read in it,
+	 * the words around them kept, and the whole is put back in the prompt, where enter keeps it as the note.
+	 */
+	const transcribe = (text: string, spans: FileSpan[]) =>
+		run("transcribing", async () => {
+			const { run: task, transcription } = await session.transcribe(spans.map((s) => s.path));
+			if (!answered(task) || !transcription) return;
+			const composed = replaceFiles(text, spans, transcription.texts);
+			checking = { id: transcription.id, text: composed };
+			editor.setText(composed);
+			say("check the transcript, then enter");
+		});
+
+	/** Files added as sources, one after another. */
+	const addFiles = (files: string[]) =>
+		run("adding", async () => {
+			for (const file of files) {
+				const { rel, run: task } = await session.addFile(file);
+				if (task && !answered(task)) return;
+				say(`added ${rel}`);
+			}
+		});
+
+	/** Puts a dialog where the prompt is, until restore brings the prompt back. */
+	const show = (component: Component) => {
+		editorHolder.clear();
+		editorHolder.addChild(component);
+		tui.setFocus(component);
+		tui.requestRender();
+	};
+	const restore = () => {
+		editorHolder.clear();
+		editorHolder.addChild(editor);
+		onPrompt = true;
+		tui.setFocus(editor);
+		showSettings();
+		tui.requestRender();
+	};
+	const auth = createAuth({ tui, theme, session, show, restore, say });
+
+	/** What a setting is now for the scope; for every task, each task's where they differ. */
+	const now = (scope: Scope, of: (task: Task) => string) => {
+		if (scope !== "all") return of(scope);
+		const each = TASKS.map(of);
+		return new Set(each).size === 1 ? each[0] : TASKS.map((task, i) => `${TASK_SHORT[task]} ${each[i]}`).join(" · ");
+	};
+	const taskModel = (task: Task) => modelId(session, task);
+	/** The line under a selector's title saying which tasks it sets. */
+	const forScope = (scope: Scope) => `for ${scopeLabel(scope)}`;
+
+	/** Which tasks a choice applies to, each with what it is now. Esc goes back to the prompt. */
+	function chooseScope(title: string, of: (task: Task) => string, next: (scope: Scope) => void): void {
+		const scopes: Scope[] = ["all", ...TASKS];
+		const choices = scopes.map((scope) => `${scopeLabel(scope)} · ${now(scope, of)}`);
+		show(new ChoiceSelector({ title, choices, theme, onSelect: (_, index) => next(scopes[index]), onCancel: restore }));
+	}
+
+	/** The model selector, in place of the prompt until a model is chosen, its search started with what was typed. */
+	function chooseModel(scope: Scope, search?: string): void {
+		show(
+			new ModelSelector({
+				models: session.runtime.available(),
+				current: scopeModel(session, scope),
+				search,
+				note: forScope(scope),
+				theme,
+				onSelect: (model) => applyModel(scope, model),
+				onCancel: restore,
+			}),
+		);
+	}
+
+	/** A new model may offer other levels, so its thinking selector follows at once; esc there keeps the level. */
+	function applyModel(scope: Scope, model: ChatModel): void {
+		session.setModel(scope, model);
+		say(`model for ${scopeLabel(scope)}: ${modelLabel(session, model)}`);
+		if (scopeLevels(session, scope).length > 1) {
+			showSettings();
+			chooseThinking(scope);
+		} else restore();
+	}
+
+	/** The thinking selector, with the levels the scope's model offers. */
+	function chooseThinking(scope: Scope): void {
+		const levels = scopeLevels(session, scope);
+		if (levels.length <= 1) {
+			restore();
+			return say(scopeModel(session, scope) ? `${now(scope, taskModel)} has no thinking levels` : "no model: /login");
+		}
+		show(
+			new ThinkingSelector({
+				levels,
+				current: scopeThinking(session, scope),
+				note: forScope(scope),
+				theme,
+				onSelect: (level) => applyThinking(scope, level),
+				onCancel: restore,
+			}),
+		);
+	}
+
+	function applyThinking(scope: Scope, level: ThinkingLevel): void {
+		session.setThinking(scope, level);
+		restore();
+		say(`thinking for ${scopeLabel(scope)}: ${level}`);
+	}
+
+	/** /model [task] [model]: a model named exactly is applied at once; anything else opens the selector searching for it. */
+	function modelCommand(argument: string): void {
+		if (!argument) return chooseScope("Model", taskModel, (scope) => chooseModel(scope));
+		const { scope, term } = splitScope(argument);
+		const model = term ? exactModel(term, session.runtime.available()) : undefined;
+		if (model) applyModel(scope, model);
+		else chooseModel(scope, term || undefined);
+	}
+
+	/** /thinking [task] [level]: a level the model offers is applied at once; otherwise say which it offers. */
+	function thinkingCommand(argument: string): void {
+		if (!argument) return chooseScope("Thinking level", (task) => thinkingOf(session, task), chooseThinking);
+		const { scope, term } = splitScope(argument);
+		const levels = scopeLevels(session, scope);
+		const level = exactLevel(term, levels);
+		if (level) applyThinking(scope, level);
+		else if (!term || levels.length <= 1) chooseThinking(scope);
+		else say(`no level "${term}" for ${scopeLabel(scope)}; try ${levels.join(", ")}`);
+	}
+
+	function quit(then = options.onQuit): void {
+		loader?.stop();
+		// Only the history stays in the terminal: the prompt, its menu, the path list and the status line go.
+		for (const holder of [listHolder, statusHolder, editorHolder]) holder.clear();
+		tui.removeChild(status);
+		tui.renderNow();
+		tui.stop();
+		terminal.setTitle("");
+		then();
+	}
+
+	/** /data: what omo keeps and where, then what can be done with it. Deleting asks again. */
+	function dataCommand(): void {
+		const dir = session.workspace.data;
+		const store = viewStore(dir);
+		const asideBytes = store.aside.reduce((sum, a) => sum + a.bytes, 0);
+		const lines = [
+			`data: ${tilde(dir)} · ${formatBytes(store.bytes)}`,
+			`record: ${ledger.events.length - 1} entries since ${store.record?.started ? day(store.record.started) : ""} · ${formatBytes(store.record?.bytes ?? 0)}`,
+			...(store.aside.length ? [`set aside: ${store.aside.length} ${store.aside.length === 1 ? "record" : "records"} · ${formatBytes(asideBytes)}`] : []),
+			"sign-ins and settings live elsewhere",
+		];
+		log.addChild(new Spacer(1));
+		for (const line of lines) log.addChild(new Text(dim(line), 1, 0));
+		const reopen = () => quit(options.onReopen ?? options.onQuit);
+		const confirm = (what: string, then: () => void) =>
+			show(
+				new ChoiceSelector({
+					title: `Delete ${what}? This cannot be undone.`,
+					choices: ["Cancel", "Delete"],
+					theme,
+					onSelect: (_, index) => (index === 1 ? then() : restore()),
+					onCancel: restore,
+				}),
+			);
+		const actions: [string, () => void][] = [
+			// An empty record has nothing to set aside.
+			...(ledger.events.length > 1
+				? ([
+						[
+							"Start a new record (this one is set aside)",
+							() => {
+								setAside(dir);
+								reopen();
+							},
+						],
+					] as [string, () => void][])
+				: []),
+			...(store.aside.length
+				? ([
+						[
+							`Delete set-aside records (${formatBytes(asideBytes)})`,
+							() =>
+								confirm("set-aside records", () => {
+									deleteAside(dir);
+									restore();
+									say("deleted set-aside records");
+								}),
+						],
+					] as [string, () => void][])
+				: []),
+			[
+				"Delete all data",
+				() =>
+					confirm("all data", () => {
+						deleteStore(dir);
+						reopen();
+					}),
+			],
+		];
+		show(new ChoiceSelector({ title: "Data", choices: actions.map(([label]) => label), theme, cancel: "back", onSelect: (_, index) => actions[index][1](), onCancel: restore }));
+	}
+
+	editor.onSubmit = (raw) => {
+		const value = raw.trim();
+		if (running) return;
+		editor.setText("");
+		if (value) editor.addToHistory(value);
+		const [command] = value.split(/\s+/);
+		const argument = value.slice(command.length).trim();
+		// A dropped file arrives as its path, which would otherwise read as a command.
+		const anyFile = () => true;
+		const startsWithFile = fileSpans(value, existsSync, anyFile)[0]?.start === 0;
+		const writeNote = (text: string) => {
+			entry();
+			log.addChild(new UserMessage(`✎ ${text}`, theme));
+			const spans = fileSpans(text, existsSync);
+			if (spans.length) transcribe(text, spans);
+			else note(text);
+		};
+		const addSource = (input: string) => {
+			const files = droppedFiles(input, existsSync, anyFile);
+			if (files) return addFiles(files);
+			run("fetching", async () => {
+				await session.add(input);
+				say("added");
+			});
+		};
+		if (!value.startsWith("/") || startsWithFile) {
+			if (value === "") {
+				// Nothing typed, nothing done: ↑ brings back what was typed before.
+			} else if (mode === "note") {
+				writeNote(value);
+			} else if (mode === "source") {
+				addSource(value);
+			} else if (startsWithFile) {
+				say("drop files in note or source mode (shift+tab)");
+			} else {
+				entry();
+				log.addChild(new UserMessage(value, theme));
+				search(value);
+			}
+		} else if (command === "/quit") {
+			quit();
+		} else if (command === "/data" && !running) {
+			dataCommand();
+		} else if (command === "/history" && !running) {
+			historyCommand();
+		} else if (command === "/judgements" && !running) {
+			judgementsCommand();
+		} else if (command === "/record") {
+			say(recordLine(ledger, understanding));
+		} else if (command === "/note" && argument) {
+			writeNote(argument);
+		} else if (command === "/outside" && (argument === "on" || argument === "off")) {
+			session.setOutside(argument === "on");
+			showSettings();
+			const web = argument === "on" && !session.runtime.status("brave") ? " · no Brave Search key, so not the web at large: /login brave" : "";
+			say(`outside sources ${argument}${web}`);
+		} else if (command === "/add" && argument) {
+			addSource(argument);
+		} else if (command === "/login") {
+			auth.login(argument || undefined);
+		} else if (command === "/logout" && !argument) {
+			void auth.logout();
+		} else if (command === "/model") {
+			modelCommand(argument);
+		} else if (command === "/thinking") {
+			thinkingCommand(argument);
+		} else {
+			say(`unknown command · ${commands.map((c) => `/${c.name}${c.argumentHint ? ` ${c.argumentHint}` : ""}`).join(", ")}`);
+		}
+		tui.requestRender();
+	};
+
+	tui.addInputListener((data) => {
+		if (matchesKey(data, "ctrl+c") || (matchesKey(data, "ctrl+d") && editor.getText() === "")) {
+			if (running) session.abort();
+			else quit();
+			return { consume: true };
+		}
+		if (matchesKey(data, "shift+tab") && editorHolder.children.includes(editor)) {
+			mode = INPUTS[(INPUTS.indexOf(mode) + 1) % INPUTS.length];
+			about = undefined;
+			showSettings();
+			tui.requestRender();
+			return { consume: true };
+		}
+		if (matchesKey(data, "escape") && running && !approving) {
+			session.abort();
+			return { consume: true };
+		}
+		if (matchesKey(data, "ctrl+v") && onPrompt && editorHolder.children.includes(editor)) {
+			void paste();
+			return { consume: true };
+		}
+		// On the path list, tab starts a note on the passage selected: the person says they already know it.
+		if (matchesKey(data, "tab") && list && !onPrompt && !running && editorHolder.children.includes(editor)) {
+			const selected = list.getSelectedItem();
+			about = selected ? shown[Number(selected.value)] : undefined;
+			mode = "note";
+			onPrompt = true;
+			tui.setFocus(editor);
+			showSettings();
+			tui.requestRender();
+			return { consume: true };
+		}
+		// On the path list, typing or dropping a file starts a note about what was just read, unless a source is being added.
+		if (list && !onPrompt && !running && editorHolder.children.includes(editor) && (data.startsWith("\x1b[200~") || /^[^\x00-\x1f\x7f]$/u.test(data))) {
+			if (mode === "query") mode = "note";
+			if (mode === "note") about = lastRead;
+			onPrompt = true;
+			tui.setFocus(editor);
+			showSettings();
+			return undefined;
+		}
+		// From an empty prompt, the down arrow goes back to the paths.
+		if (matchesKey(data, "down") && list && onPrompt && editorHolder.children.includes(editor) && editor.getText() === "" && !running) {
+			onPrompt = false;
+			tui.setFocus(list);
+			showSettings();
+			tui.requestRender();
+			return { consume: true };
+		}
+		return undefined;
+	});
+
+	/**
+	 * Ctrl+V: copied files are put in the prompt as their paths, as a terminal pastes a dropped file; a copied image is
+	 * kept in the store and put in as its path; copied text as it is.
+	 */
+	async function paste(): Promise<void> {
+		const clipboard = getNativeClipboard();
+		try {
+			const files = await clipboard?.getFilePaths?.();
+			if (files?.length) return insert(files.map(escapePath).join(" "));
+			const image = await clipboard?.getImage();
+			if (image) {
+				const dir = join(room.data, "pasted");
+				mkdirSync(dir, { recursive: true, mode: 0o700 });
+				const file = join(dir, `${createHash("sha256").update(image).digest("hex").slice(0, 16)}.png`);
+				writeFileSync(file, image, { mode: 0o600 });
+				return insert(escapePath(file));
+			}
+			const text = await clipboard?.getText();
+			if (text) insert(text);
+		} catch (error) {
+			say(`error: could not read the clipboard: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+	const insert = (text: string) => {
+		const before = editor.getText();
+		editor.insertTextAtCursor(before && !/\s$/.test(before) ? ` ${text}` : text);
+		tui.requestRender();
+	};
+
+	// The folder opens with its latest queries in short, and the paths of the last one still to read.
+	const visits = ledger.history();
+	const earlier = visits.length - RECENT_QUERIES;
+	if (earlier > 0) log.addChild(new Text(dim(`${earlier} earlier ${earlier === 1 ? "query" : "queries"} · /history`), 1, 0));
+	for (const v of visits.slice(-RECENT_QUERIES)) showVisit(v);
+	const open = visits.length ? session.offer() : [];
+	if (open.length) {
+		found = open.length;
+		showPaths(open);
+		onPrompt = true;
+		tui.setFocus(editor);
+	}
+	showSettings();
+	tui.start();
+	return { tui, idle: async () => void (await running) };
+}
