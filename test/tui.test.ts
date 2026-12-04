@@ -63,8 +63,10 @@ test("a query shows paths, reading one opens the next, a note is judged, the mod
 	// One line under the prompt: outside sources, each task's model, and the keys that apply on the path list.
 	// One model for every task is named once.
 	assert.match(shown, / outside off · m:medium\s+enter read · tab I know this · esc prompt/);
-	// On a narrow terminal the header stays one line, the folder cut in the middle.
-	assert.match(screen(60).split("\n")[0], /^ omo · \/.*\.\.\..* · 4 sources$/);
+	// On a narrow terminal the header stays one line, the folder cut in the middle. The width is set from the header
+	// itself, since the temporary folder's path is short on some systems and long on others.
+	const header = ` omo · ${root} · 4 sources`;
+	assert.match(screen(header.length - 4).split("\n")[0], /^ omo · \/.*\.\.\..* · 4 sources$/);
 	// The prompt's label is cut to fit, not dropped.
 	assert.match(screen(30), /── query ─+\n/);
 	// On a narrow terminal the keys stay and the settings are cut.
