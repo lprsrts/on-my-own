@@ -36,7 +36,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { createAuth } from "./auth.ts";
-import { exportFolder } from "./export.ts";
+import { exportRecord as exportVault } from "./export.ts";
 import { droppedFiles, escapePath, type FileSpan, fileSpans, replaceFiles } from "./media.ts";
 import { Border, ChoiceSelector, ModelSelector, openInBrowser, ThinkingSelector, UserMessage, VerdictSelector } from "./components.ts";
 import { dataDir, readConfig, updateConfig } from "./config.ts";
@@ -1213,8 +1213,8 @@ export function startTui(options: TuiOptions): Tui {
 	}
 
 	/**
-	 * /export: the folder's record as Markdown files in a directory named for the folder, under the place given, or
-	 * the one used last, or ~/omo-export. The place is remembered.
+	 * /export: the whole record as an Obsidian vault at the place given, or the one used last, or ~/omo-export. The
+	 * place is remembered.
 	 */
 	function exportRecord(place: string): void {
 		// A folder dropped on the prompt comes quoted or with its spaces escaped.
@@ -1222,12 +1222,12 @@ export function startTui(options: TuiOptions): Tui {
 		const expandHome = (p: string) => (p === "~" || p.startsWith("~/") ? homedir() + p.slice(1) : p);
 		const to = resolve(expandHome(typed || readConfig().exportTo || join(homedir(), "omo-export")));
 		try {
-			const done = exportFolder(session.workspace, to);
+			const done = exportVault({ data: session.workspace.data, to, open: session.workspace });
 			updateConfig((config) => {
 				config.exportTo = to;
 			});
 			const n = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
-			say(`exported to ${hyperlink(tilde(done.dir), pathToFileURL(done.dir).href)} · ${[n(done.queries, "query", "queries"), n(done.notes, "note"), n(done.passages, "passage"), n(done.images, "page image")].join(", ")}`);
+			say(`exported to ${hyperlink(tilde(done.dir), pathToFileURL(done.dir).href)} · ${[n(done.folders, "folder"), n(done.sources, "source"), n(done.passages, "passage"), n(done.queries, "query", "queries"), n(done.notes, "note"), n(done.images, "page image")].join(", ")}`);
 		} catch (error) {
 			say(`could not export: ${error instanceof Error ? error.message : String(error)}`);
 		}
@@ -1265,7 +1265,7 @@ export function startTui(options: TuiOptions): Tui {
 		const action = (label: string, then: () => void): [string, () => void][] => [[label, then]];
 		const actions: [string, () => void][] = [
 			...action("Folders: see and delete what is kept of each", () => foldersDialog()),
-			...action(`Export this folder's record as Markdown, for Obsidian or any Markdown viewer (/export [folder])`, () => {
+			...action(`Export your whole record as an Obsidian vault (/export [folder])`, () => {
 				restore();
 				exportRecord("");
 			}),

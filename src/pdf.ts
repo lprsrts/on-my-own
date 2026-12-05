@@ -12,7 +12,7 @@ interface PageLine {
 }
 
 interface StructuredText {
-	blocks: Array<{ type: string; lines?: Array<{ text: string; bbox: { x: number; y: number; w: number; h: number } }> }>;
+	blocks: Array<{ type: string; lines?: Array<{ text: string; bbox: { x: number; y: number; w: number; h: number }; font?: { size?: number } }> }>;
 }
 
 function open(bytes: Uint8Array): mupdf.Document {
@@ -32,6 +32,38 @@ function pageLines(page: mupdf.Page): PageLine[] {
 		}
 	}
 	return lines;
+}
+
+/**
+ * Each page's title, as its own words: the line set in the largest type, with the lines of the same size that follow
+ * it in its block. None when nothing on the page stands out from the text, and never a line that heads or foots most
+ * pages, such as the course's name.
+ */
+export function pageTitles(bytes: Uint8Array): (string | undefined)[] {
+	const doc = open(bytes);
+	const pages: { text: string; size: number; block: number }[][] = [];
+	for (let i = 0; i < doc.countPages(); i++) {
+		const structured = JSON.parse(doc.loadPage(i).toStructuredText("preserve-whitespace").asJSON()) as StructuredText;
+		pages.push(
+			structured.blocks.flatMap((b, block) =>
+				b.type === "text" ? (b.lines ?? []).map((l) => ({ text: l.text.replace(/\s+/g, " ").trim(), size: l.font?.size ?? 0, block })) : [],
+			),
+		);
+	}
+	const onPages = new Map<string, number>();
+	for (const lines of pages) for (const text of new Set(lines.map((l) => l.text))) onPages.set(text, (onPages.get(text) ?? 0) + 1);
+	const running = (text: string) => (onPages.get(text) ?? 0) >= Math.max(3, pages.length * 0.3);
+	const sizes = pages.flatMap((lines) => lines.filter((l) => /\p{L}{2}/u.test(l.text)).map((l) => l.size)).sort((a, b) => a - b);
+	const body = sizes[Math.floor(sizes.length / 2)] ?? 0;
+	return pages.map((lines) => {
+		const words = lines.filter((l) => /\p{L}{2}/u.test(l.text) && !running(l.text));
+		const largest = Math.max(0, ...words.map((l) => l.size));
+		if (largest < body * 1.15) return undefined;
+		const first = lines.indexOf(words.find((l) => l.size === largest)!);
+		const title = [lines[first].text];
+		for (let i = first + 1; i < lines.length && lines[i].block === lines[first].block && Math.abs(lines[i].size - largest) < 0.5; i++) title.push(lines[i].text);
+		return title.join(" ");
+	});
 }
 
 /** The text of every page, in order. */

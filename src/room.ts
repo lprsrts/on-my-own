@@ -242,12 +242,21 @@ export class Room {
 	/** Images in the folder that no model has read yet, as of the last sync, relative to the folder. */
 	unread: string[] = [];
 
-	constructor(root: string, data: string) {
+	/**
+	 * A folder's room as the store keeps it, read without the folder: for one that is not open, or no longer there.
+	 * Undefined when the store has no copies of it.
+	 */
+	static stored(data: string, key: string, root?: string): Room | undefined {
+		const manifest = readManifest(join(data, "folders", key, "room.json"));
+		return manifest && new Room(manifest.root ?? root ?? join(data, "folders", key), data, key);
+	}
+
+	constructor(root: string, data: string, key?: string) {
 		this.root = root;
 		this.data = data;
 		// native: on a case-insensitive disk it gives the path's real case, so one folder has one key however it is typed.
-		this.realRoot = realpathSync.native(root);
-		this.stateDir = stateDirOf(data, this.realRoot);
+		this.realRoot = key ? root : realpathSync.native(root);
+		this.stateDir = key ? join(data, "folders", key) : stateDirOf(data, this.realRoot);
 		this.dir = join(this.stateDir, "room");
 		this.manifestFile = join(this.stateDir, "room.json");
 		mkdirSync(this.dir, PRIVATE_DIR);

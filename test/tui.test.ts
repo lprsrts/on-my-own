@@ -8,6 +8,8 @@ import { stripTerminalSequences } from "@earendil-works/pi-tui";
 
 // An empty settings folder for this test, so the real one is neither read nor changed.
 process.env.OMO_DIR = mkdtempSync(join(tmpdir(), "omo-tui-settings-"));
+// An export with no place given goes where config.json says, else to ~/omo-export: here, never the home folder.
+writeFileSync(join(process.env.OMO_DIR, "config.json"), JSON.stringify({ exportTo: mkdtempSync(join(tmpdir(), "omo-tui-export-")) }));
 import { createRuntime } from "../src/models.ts";
 import { createSession, openWorkspace } from "../src/session.ts";
 import { askToSetAside, askWhichFolder, startTui } from "../src/tui.ts";
@@ -402,7 +404,7 @@ test("/data shows what omo keeps; a new record sets this one aside and opens aga
 	await first.command("/data");
 	assert.match(first.screen(), /data: \S+ · \d+ (B|KB|MB)/);
 	assert.match(first.screen(), /record: \d+ entries since \d{4}-\d\d-\d\d/);
-	assert.match(first.screen(), /Data[\s\S]*→ Folders: see and delete what is kept of each[\s\S]*Export this folder's record as Markdown[\s\S]*Start a new record \(this one is set aside\)[\s\S]*Delete copies nothing uses[\s\S]*Delete all data[\s\S]*esc back/);
+	assert.match(first.screen(), /Data[\s\S]*→ Folders: see and delete what is kept of each[\s\S]*Export your whole record as an Obsidian vault[\s\S]*Start a new record \(this one is set aside\)[\s\S]*Delete copies nothing uses[\s\S]*Delete all data[\s\S]*esc back/);
 	assert.doesNotMatch(first.screen(), /Delete set-aside records/);
 	await first.press("\x1b[B");
 	await first.press("\x1b[B");
