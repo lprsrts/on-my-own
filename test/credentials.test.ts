@@ -1,3 +1,5 @@
+// Settings and the store in a new temporary folder, however the test is run: never the person's own.
+import "./isolate.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";

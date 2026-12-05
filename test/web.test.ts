@@ -1,3 +1,5 @@
+// Settings and the store in a new temporary folder, however the test is run: never the person's own.
+import "./isolate.ts";
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";

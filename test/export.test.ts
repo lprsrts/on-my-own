@@ -1,3 +1,5 @@
+// Settings and the store in a new temporary folder, however the test is run: never the person's own.
+import "./isolate.ts";
 import assert from "node:assert/strict";
 import * as mupdf from "mupdf";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
