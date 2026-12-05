@@ -1,15 +1,12 @@
 #!/usr/bin/env node
-// Entry point: opens the sources folder given (or the current one) and starts the interface, opening it again when
-// the store changes under it (/data).
+// Entry point: a command tells of the record and exits (cli.ts); otherwise omo opens the sources folder given (or the
+// current one) and starts the interface, opening it again when the store changes under it (/data).
 import { resolve } from "node:path";
 import { styleText } from "node:util";
+import { runCli } from "./cli.ts";
 import { configDir, dataDir, readConfig } from "./config.ts";
-import { RecordError } from "./ledger.ts";
-import { createRuntime } from "./models.ts";
-import { createSession, openWorkspace, type Workspace } from "./session.ts";
-import { adoptMoved, findMoved, setAside } from "./store.ts";
-import { surveyFolder, tooMuch } from "./room.ts";
-import { askMoved, askToSetAside, askWhichFolder, type Screen, screenOf, startTui } from "./tui.ts";
+import type { Workspace } from "./session.ts";
+import type { Screen } from "./tui.ts";
 
 const dim = (s: string) => styleText("dim", s, { stream: process.stderr });
 const fail = (error: unknown): never => {
@@ -19,9 +16,28 @@ const fail = (error: unknown): never => {
 
 process.title = "omo";
 
+const asked = await runCli(process.argv.slice(2), {
+	out: (text) => process.stdout.write(text),
+	err: (text) => process.stderr.write(text),
+	cwd: process.cwd(),
+	data: dataDir(),
+	shell: process.env.SHELL,
+	tty: process.stdout.isTTY,
+});
+if ("exit" in asked) {
+	process.exitCode = asked.exit;
+	await new Promise<void>((done) => process.stdout.write("", () => done()));
+	process.exit(asked.exit);
+}
+
+// The interface and all it reads are loaded only now, so a command, such as the completion a shell runs at its start,
+// does not wait for them.
+const [{ RecordError }, { createRuntime }, { createSession, openWorkspace }, { adoptMoved, findMoved, setAside }, { surveyFolder, tooMuch }, { askMoved, askToSetAside, askWhichFolder, screenOf, startTui }] =
+	await Promise.all([import("./ledger.ts"), import("./models.ts"), import("./session.ts"), import("./store.ts"), import("./room.ts"), import("./tui.ts")]);
+
 /** The folder named, or the one omo is started in; one with a lot in it is surveyed first, to ask before reading it. */
 const root = await (async () => {
-	let folder = resolve(process.argv[2] ?? ".");
+	let folder = resolve(asked.open ?? ".");
 	for (;;) {
 		const survey = surveyFolder(folder, dataDir());
 		if (!tooMuch(survey)) return folder;

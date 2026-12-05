@@ -36,7 +36,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { createAuth } from "./auth.ts";
-import { exportRecord as exportVault } from "./export.ts";
+import { exportedCounts, exportPlace, exportRecord as exportVault } from "./export.ts";
 import { droppedFiles, escapePath, type FileSpan, fileSpans, replaceFiles } from "./media.ts";
 import { Border, ChoiceSelector, ModelSelector, openInBrowser, ThinkingSelector, UserMessage, VerdictSelector } from "./components.ts";
 import { dataDir, readConfig, updateConfig } from "./config.ts";
@@ -1217,17 +1217,13 @@ export function startTui(options: TuiOptions): Tui {
 	 * place is remembered.
 	 */
 	function exportRecord(place: string): void {
-		// A folder dropped on the prompt comes quoted or with its spaces escaped.
-		const typed = place.replace(/^(['"])(.*)\1$/, "$2").replace(/\\ /g, " ");
-		const expandHome = (p: string) => (p === "~" || p.startsWith("~/") ? homedir() + p.slice(1) : p);
-		const to = resolve(expandHome(typed || readConfig().exportTo || join(homedir(), "omo-export")));
+		const to = exportPlace(place, readConfig().exportTo);
 		try {
 			const done = exportVault({ data: session.workspace.data, to, open: session.workspace });
 			updateConfig((config) => {
 				config.exportTo = to;
 			});
-			const n = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
-			say(`exported to ${hyperlink(tilde(done.dir), pathToFileURL(done.dir).href)} · ${[n(done.folders, "folder"), n(done.sources, "source"), n(done.passages, "passage"), n(done.queries, "query", "queries"), n(done.notes, "note"), n(done.images, "page image")].join(", ")}`);
+			say(`exported to ${hyperlink(tilde(done.dir), pathToFileURL(done.dir).href)} · ${exportedCounts(done)}`);
 		} catch (error) {
 			say(`could not export: ${error instanceof Error ? error.message : String(error)}`);
 		}

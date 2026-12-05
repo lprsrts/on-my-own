@@ -3,7 +3,8 @@
 // opened is a folder of the vault. Only the person's own words, the sources' own words and pointers go in, as
 // everywhere in omo: a passage is named by the heading or slide title it sits under, never by model text.
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, sep } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { type PassageState, Understanding } from "./graph.ts";
 import { Ledger, type LedgerEvent, type Visit } from "./ledger.ts";
 import { type Origin, Room } from "./room.ts";
@@ -23,6 +24,22 @@ export interface Exported {
 	queries: number;
 	notes: number;
 	images: number;
+}
+
+/**
+ * Where an export goes: the place given, as typed or as a folder dropped on the terminal comes (quoted, or with its
+ * spaces escaped; ~ for home), else the place used last, else ~/omo-export.
+ */
+export function exportPlace(typed: string, last?: string): string {
+	const place = typed.trim().replace(/^(['"])(.*)\1$/, "$2").replace(/\\ /g, " ");
+	const expandHome = (p: string) => (p === "~" || p.startsWith("~/") ? homedir() + p.slice(1) : p);
+	return resolve(expandHome(place || last || join(homedir(), "omo-export")));
+}
+
+/** What an export wrote, in words. */
+export function exportedCounts(done: Exported): string {
+	const n = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+	return [n(done.folders, "folder"), n(done.sources, "source"), n(done.passages, "passage"), n(done.queries, "query", "queries"), n(done.notes, "note"), n(done.images, "page image")].join(", ");
 }
 
 /** Lists the files an export wrote, so the next one into the same place removes only its own that are gone. */
@@ -109,7 +126,7 @@ const quote = (title: string, text: string, folded = false) =>
 const quoted = (text: string) => text.split("\n").map((l) => (l ? `> ${l}` : ">")).join("\n");
 
 /** A folder omo has opened, as the vault shows it. */
-interface Folder {
+export interface Folder {
 	key: string;
 	name: string;
 	root?: string;
@@ -120,7 +137,7 @@ interface Folder {
 }
 
 /** A passage of the vault: where it is, if a folder still has it, and its note. */
-interface Entry {
+export interface Entry {
 	ref: Ref;
 	folder: Folder;
 	p?: Passage;
@@ -136,13 +153,11 @@ export interface Open {
 }
 
 /**
- * Writes the whole record into `to` as an Obsidian vault: a folder for each folder omo has a history in, holding a
- * note for the folder, each source, each passage of its maps, each query and each note, and the page images of PDF
- * passages. A passage met in more than one folder belongs to the first that met it, the open one first. Exporting again into the same place brings it up to date: its own files are written again, and those it
- * wrote before that are no longer in the record are removed. Nothing else there is touched. It refuses a place inside
- * a folder omo reads.
+ * Your record as the vault and `omo record` show it: each folder omo has a history in, the passages you met there and
+ * the next steps of its queries, named by the words they sit under, with where you stand, your notes and queries.
+ * A passage met in more than one folder belongs to the first that met it, the open one first.
  */
-export function exportRecord(o: { data: string; to: string; open?: Open }): Exported {
+export function readRecord(o: { data: string; open?: Open }) {
 	const { data } = o;
 	const record = new Ledger(data);
 	const events = record.events;
@@ -152,14 +167,6 @@ export function exportRecord(o: { data: string; to: string; open?: Open }): Expo
 		.filter((f) => f.queries > 0 || f.notes > 0 || f.key === openKey)
 		.sort((a, b) => Number(b.key === openKey) - Number(a.key === openKey));
 
-	mkdirSync(o.to, { recursive: true });
-	const target = realpathSync.native(o.to);
-	for (const f of known) {
-		const root = f.exists && f.root ? realpathSync.native(f.root) : undefined;
-		if (root && (target === root || target.startsWith(`${root}${sep}`))) throw new Error(`not inside ${root}: omo would read the export as sources`);
-	}
-
-	const written = new Map<string, string | Uint8Array>();
 	const taken = new Set<string>();
 	/** A path in the vault for a note with the first of these names no other note has; its name is the link to it. */
 	const claim = (folder: string, ...names: string[]): string => {
@@ -304,6 +311,50 @@ export function exportRecord(o: { data: string; to: string; open?: Open }): Expo
 		if (!rejected || !note) continue;
 		for (const ref of j.supports) if (!rejected.has(refKey(ref))) inYourWords.set(refKey(ref), [...(inYourWords.get(refKey(ref)) ?? []), note]);
 	}
+	return { folders, dirOf, entries, sources, mappedUnder, nextFor, links, neededBy, found, stateOf, link, queryName, noteName, queryText, verdicts, inYourWords, notes, understanding, quoteOf };
+}
+
+export type RecordView = ReturnType<typeof readRecord>;
+
+/** Where you stand with a folder's passages, as its note and `omo record` tell it, in this order. */
+export const STANDING = [
+	{ key: "understood", title: "Understood" },
+	{ key: "walked", title: "Read, not yet in your own words" },
+	{ key: "restated", title: "Covered by a passage stating the same" },
+	{ key: "faded", title: "Understood before, now faded: worth reading again" },
+	{ key: "contradicted", title: "Contradicted by a note you accepted" },
+	{ key: "next", title: "Next" },
+	{ key: "new", title: "Met in a judgement, not read" },
+] as const;
+export type Standing = (typeof STANDING)[number]["key"];
+
+/** A folder's passages by where you stand with them: a passage not read that a query offers now is next. */
+export function standing(r: Pick<RecordView, "entries" | "understanding" | "nextFor">, f: Folder): Map<Standing, Entry[]> {
+	const by = new Map<Standing, Entry[]>(STANDING.map(({ key }) => [key, []]));
+	for (const e of r.entries.values()) {
+		if (e.folder !== f) continue;
+		const state = r.understanding.state(e.ref);
+		by.get(state === "new" && r.nextFor.has(refKey(e.ref)) ? "next" : state)!.push(e);
+	}
+	return by;
+}
+
+/**
+ * Writes the whole record into `to` as an Obsidian vault: a folder for each folder omo has a history in, holding a
+ * note for what you understand there, each source, each passage you met and each next step, each query and each note,
+ * and the page images of PDF passages. Exporting again into the same place brings it up to date: its own files are
+ * written again, and those it wrote before that are no longer in the record are removed. Nothing else there is
+ * touched. It refuses a place inside a folder omo reads.
+ */
+export function exportRecord(o: { data: string; to: string; open?: Open }): Exported {
+	const { folders, dirOf, entries, sources, mappedUnder, nextFor, links, neededBy, found, stateOf, link, queryName, noteName, queryText, verdicts, inYourWords, notes, understanding, quoteOf } = readRecord(o);
+	mkdirSync(o.to, { recursive: true });
+	const target = realpathSync.native(o.to);
+	for (const f of folders) {
+		const root = f.root && existsSync(f.root) ? realpathSync.native(f.root) : undefined;
+		if (root && (target === root || target.startsWith(`${root}${sep}`))) throw new Error(`not inside ${root}: omo would read the export as sources`);
+	}
+	const written = new Map<string, string | Uint8Array>();
 	const pathOf = (folder: Folder, kind: string, name: string) => join(dirOf.get(folder)!, kind, `${name}.md`);
 
 	let images = 0;
@@ -428,23 +479,19 @@ export function exportRecord(o: { data: string; to: string; open?: Open }): Expo
 		// The folder's note: what you understand there, in your own words, what you have only read, what faded, what a
 		// note of yours went against, and what is next; then your notes, queries and sources.
 		const dir = dirOf.get(f)!;
-		const mine = [...entries.values()].filter((e) => e.folder === f);
 		const lines = [...properties({ title: dir, type: "folder", tags: ["omo/folder"], path: f.root }), `# What I understand in ${dir}`, ""];
 		if (f.root) lines.push(`\`${f.root}\``, "");
 		const section = (title: string, these: Entry[], line: (e: Entry) => string) => {
 			if (these.length) lines.push(`## ${title}`, "", ...these.map(line), "");
 		};
-		const inState = (state: PassageState) => mine.filter((e) => understanding.state(e.ref) === state && !(state === "new" && nextFor.has(refKey(e.ref))));
-		section("Understood", inState("understood"), (e) => {
-			const words = (inYourWords.get(refKey(e.ref)) ?? []).map((n) => wiki(noteName.get(n.id)!));
-			return `- ${wiki(e.name)}${words.length ? `, in your words: ${words.join(", ")}` : ""}`;
-		});
-		section("Read, not yet in your own words", inState("walked"), (e) => `- ${wiki(e.name)}`);
-		section("Covered by a passage stating the same", inState("restated"), (e) => `- ${wiki(e.name)}`);
-		section("Understood before, now faded: worth reading again", inState("faded"), (e) => `- ${wiki(e.name)}`);
-		section("Contradicted by a note you accepted", inState("contradicted"), (e) => `- ${wiki(e.name)}`);
-		section("Next", mine.filter((e) => understanding.state(e.ref) === "new" && nextFor.has(refKey(e.ref))), (e) => `- ${wiki(e.name)}, on the way to ${nextFor.get(refKey(e.ref))!.map((q) => wiki(queryName.get(q)!)).join(", ")}`);
-		section("Met in a judgement, not read", inState("new"), (e) => `- ${wiki(e.name)}`);
+		const stand = standing({ entries, understanding, nextFor }, f);
+		for (const { key, title } of STANDING) {
+			section(title, stand.get(key)!, (e) => {
+				if (key === "next") return `- ${wiki(e.name)}, on the way to ${nextFor.get(refKey(e.ref))!.map((q) => wiki(queryName.get(q)!)).join(", ")}`;
+				const words = key === "understood" ? (inYourWords.get(refKey(e.ref)) ?? []).map((n) => wiki(noteName.get(n.id)!)) : [];
+				return `- ${wiki(e.name)}${words.length ? `, in your words: ${words.join(", ")}` : ""}`;
+			});
+		}
 		const yours = f.tree.flatMap(({ visit }) => visit.entries.filter((e) => e.kind === "note"));
 		if (yours.length) lines.push("## Your notes", "", ...yours.map((n) => `- ${wiki(noteName.get(n.id)!)} · ${day(n.at)}`), "");
 		if (f.tree.length) {

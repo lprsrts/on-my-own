@@ -19,4 +19,5 @@
 ```sh
 npm install -g on-my-own
 omo path/to/sources
+omo record    # what you understand there, without opening omo; omo --help for the rest
 ```
